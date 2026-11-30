@@ -26,6 +26,7 @@ def load(name, file):
 r6 = load('r6', 'autotune-r6.py')
 r13 = load('r13', 'r13-campaign.py')
 quality = load('quality', 'quality-r11.py')
+r15 = load('r15_residency', 'r15_residency.py')
 DENSE = {'r14_dense_q5', 'r14_dense_q6', 'gemmi_dp_ps5_32', 'gemmi_dp_ps5_64', 'r14_base_q5', 'r14_base_q6', 'r14_f16_q5', 'r14_f16_q6'}
 
 
@@ -208,7 +209,7 @@ def load_bench_reference(root, ident, holdout, corpus):
     r6.require(set(summary['reports'])==tasks, 'cross-mode reference workloads differ')
 
 
-def cross_check_greedy(root, task, enabled, tile, iq, types, k, s, model, flags, sig, nv):
+def cross_check_greedy(root, task, enabled, tile, iq, types, k, s, model, flags, sig, nv, residency=None):
     # Validate the original scored-arm records, not only the generated summary.
     # A/B/B/A means quality's control is matched with 1 and 4, candidate with 2 and 3.
     hashes={}
@@ -220,6 +221,7 @@ def cross_check_greedy(root, task, enabled, tile, iq, types, k, s, model, flags,
         r6.require(request.get('mode')=='bench' and request.get('flags')==flags and request.get('knobs')==k,
                    'cross-mode reference dispatch/settings differ')
         text=log.read_text(errors='replace');r6.evidence(text,k);check_marks(text,tile,types,iq)
+        if residency is not None: r15.same(residency,r15.validate(text,'full'))
         _,greedy,vocab,_=fixed_record(json.loads(record.read_text()),k,s,model,'fixed')
         r6.require(vocab==nv, 'cross-mode vocabulary differs')
         match(greedy,sig,True)
@@ -238,10 +240,13 @@ def main():
     p.add_argument('--threads',type=int,choices=(4,6,8,16),default=6);p.add_argument('--chunk',type=int,choices=(128,256,512,1024),default=512)
     p.add_argument('--timeout',type=int,default=7200);p.add_argument('--min-ram-mb',type=int,default=1024)
     p.add_argument('--bench-reference',type=Path,help='cross-check quality against matching validated fixed-decode A/B/B/A evidence')
+    p.add_argument('--r15-pool-mb',type=int,choices=(512,1024,2048),default=2048,help='fixed pool geometry for all arms in strict mode')
+    p.add_argument('--require-full-residency',action='store_true',help='R15: refuse reduced pools and require identical actual placements')
     p.add_argument('--corpus',type=Path);p.add_argument('--ctx-len',type=int,default=512);p.add_argument('--chunks',type=int,default=8)
     a=p.parse_args()
     s=r6.settings_ok(dict(ctx=a.ctx,pp=list(map(int,a.pp.split(','))),tg=a.tg,reps=a.reps,timeout=a.timeout,min_ram_mb=a.min_ram_mb,kv='q8'))
     k=r6.knobs_ok({**r6.BASE,'threads':a.threads,'chunk':a.chunk})
+    r6.require(a.require_full_residency or a.r15_pool_mb==2048,'pool cap requires full residency')
     r6.require(a.tile or a.base_iq_tile!=a.iq_tile,'identical control/candidate')
     r6.require(a.bench_reference is None or a.mode=='quality','--bench-reference is only valid in quality mode')
     r6.require(a.mode!='kld' or (a.corpus is not None and 128<=a.ctx_len<=a.ctx and a.chunks>0),'KLD requires valid corpus/coverage')
@@ -262,12 +267,14 @@ def main():
                     ref_paths.extend(a.bench_reference/(stem+suffix) for suffix in ('-request.json','.log','.json'))
             ref_stamp = stat_identity(ref_paths)
             load_bench_reference(a.bench_reference,ident,holdout,corpus)
+        residency_ref = None
         for task in (('corpus',) if a.mode=='kld' else ('prose','holdout')+ (('corpus',) if a.corpus else ())):
             runs=[]
             for i,enabled in enumerate((0,1,1,0) if a.mode=='bench' else (0,1),1):
                 tile=a.tile if enabled else 0; iq=a.iq_tile if enabled else a.base_iq_tile
                 stem=f'{task}-{i}-tile{tile}-iq{iq}'; log=session.out/(stem+'.log'); result=session.out/(stem+'.json'); dump=session.out/(stem+'.bin')
                 env=r6.child_env(k); flags=dict(STRATA_PS5_R11_IQ32='1',STRATA_PS5_R12_IQ_INT_TILE=str(iq),STRATA_PS5_R13_LUT='off',STRATA_PS5_R14_DENSE_TILE=str(tile),STRATA_PS5_R14_DENSE_TYPE=a.types,STRATA_PS5_R14_TRACE='1')
+                if a.require_full_residency: flags.update(STRATA_PS5_R15_RESIDENCY='full', STRATA_PS5_R15_POOL_MB=str(a.r15_pool_mb))
                 env.update(flags)
                 if a.mode=='profile': env.update(STRATA_VK_PROF='1',STRATA_VK_STATS='1',STRATA_PS5_R11_PROFILE='1',STRATA_PS5_R13_MEM_TRACE='1',STRATA_PS5_R13_QUANT_TRACE='1',STRATA_R7_TOKEN_TIMING='1')
                 if a.mode=='kld':
@@ -283,9 +290,13 @@ def main():
                 def inputs_ok():
                     r6.require(stat_identity(paths)==stamp,'model/binary/corpus changed during campaign')
                     r6.require(r6.file_id(session.holdout)==holdout and (a.corpus is None or r6.file_id(a.corpus)==corpus),'corpus changed')
-                inputs_ok(); mem=r6.run_child(cmd,env,log,a.timeout,a.min_ram_mb);inputs_ok()
+                inputs_ok(); mem=(r15.run_child(r6,cmd,env,log,a.timeout,a.min_ram_mb) if a.require_full_residency else r6.run_child(cmd,env,log,a.timeout,a.min_ram_mb));inputs_ok()
                 text=log.read_text(errors='replace'); evidence=r6.evidence(text,k);check_marks(text,tile,a.types,iq)
                 run=dict(memory=mem,evidence=evidence)
+                if a.require_full_residency:
+                    run['residency']=r15.validate(text,'full',require_decode=a.mode in ('bench','quality','profile'))
+                    if residency_ref is None: residency_ref=run['residency']
+                    else: r15.same(residency_ref,run['residency'])
                 if a.mode=='kld':
                     quality.check_dump(dump,text,a.ctx_len,a.chunks);run['sha256']=r6.digest(dump)
                 else:
@@ -295,7 +306,7 @@ def main():
                     if a.mode=='quality':
                         run['sha256']=check_raw(dump,sig,nv,rows)
                         if a.bench_reference is not None:
-                            run['greedy_reference']=cross_check_greedy(a.bench_reference,task,enabled,tile,iq,a.types,k,s,a.model,flags,sig,nv)
+                            run['greedy_reference']=cross_check_greedy(a.bench_reference,task,enabled,tile,iq,a.types,k,s,a.model,flags,sig,nv,run.get('residency'))
                     match(sig,sig,a.mode!='natural')
                     if a.mode=='profile':run['diagnostics']=profile_report(text)
                 r6.atomic_json(session.out/(stem+'-checked.json'),run);runs.append(run)
@@ -312,7 +323,7 @@ def main():
         r6.atomic_json(session.out/'summary.json',dict(mode=a.mode,accepted=accepted,validated=True,reports=reports,production_promotion=False,greedy_cross_validated=a.mode=='quality' and a.bench_reference is not None))
         return 0 if accepted or a.mode!='bench' else 1
     except (r6.Reject,ValueError,KeyError,TypeError,OSError,IndexError,OverflowError,subprocess.SubprocessError) as exc:
-        r6.atomic_json(session.out/'summary.json',dict(mode=a.mode,accepted=False,validated=False,error=str(exc),reports=reports));print(f'REJECT: {exc}',file=sys.stderr);return 1
+        r6.atomic_json(session.out/'summary.json',dict(mode=a.mode,accepted=False,validated=False,error=str(exc),status=r15.status(exc),reports=reports));print(f'REJECT: {exc}',file=sys.stderr);return 1
 
 
 if __name__=='__main__':sys.exit(main())
