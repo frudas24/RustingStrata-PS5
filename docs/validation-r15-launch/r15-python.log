@@ -1,0 +1,40 @@
+test_causal_mock (__main__.Residency.test_causal_mock) ... 1-full
+2-mailbox
+3-partial
+4-full
+1-full
+2-full
+3-full
+1-full
+ok
+test_empty_partial_pool_and_rounded_slots (__main__.Residency.test_empty_partial_pool_and_rounded_slots) ... ok
+test_exact_work_coverage (__main__.Residency.test_exact_work_coverage) ... ok
+test_failure_classification (__main__.Residency.test_failure_classification) ... ok
+test_fp32_comparator (__main__.Residency.test_fp32_comparator) ... ok
+test_missing_duplicate_and_retirement (__main__.Residency.test_missing_duplicate_and_retirement) ... ok
+test_mutations (__main__.Residency.test_mutations) ... ok
+test_placement_drift (__main__.Residency.test_placement_drift) ... ok
+test_plan_mutations (__main__.Residency.test_plan_mutations) ... ok
+test_raw_rechecks_bound_to_verified_digest (__main__.Residency.test_raw_rechecks_bound_to_verified_digest) ... ok
+test_strict_r14_campaign_and_cross_reference (__main__.Residency.test_strict_r14_campaign_and_cross_reference) ... prose-1-tile0-iq64
+prose-2-tile64-iq64
+prose-3-tile64-iq64
+prose-4-tile0-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+holdout-3-tile64-iq64
+holdout-4-tile0-iq64
+prose-1-tile0-iq64
+prose-2-tile64-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+prose-1-tile0-iq64
+REJECT: R15 RESIDENCY_MISMATCH: requested pool cap differs from allocation plan
+ok
+test_three_regimes (__main__.Residency.test_three_regimes) ... ok
+test_workload_separates_predictions (__main__.Residency.test_workload_separates_predictions) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.360s
+
+OK
