@@ -1,37 +1,52 @@
-# PS5 version history (R1 → R13-Launch2)
+# PS5 version history (R1 → R15-Final)
 
 This is the round-by-round record the [README](../README.md) used to carry inline. It grows with every round, so it
 lives in its own document and the README keeps a pointer: a new round extends this page, not the front page.
 
-The tables end at **R13-Launch2**, which is where this history was extracted. The tree's tip (**R14-Launch2**,
-`a4e95a3`) also ships [PS5-R14.md](PS5-R14.md), [PS5-R14-AUDIT.md](PS5-R14-AUDIT.md), [PS5-R14-LAUNCH.md](PS5-R14-LAUNCH.md)
-and [PS5-R14-LAUNCH2.md](PS5-R14-LAUNCH2.md); those rounds are not folded into the tables below yet.
+The tables run to **R15-Final** (`4f78592`), the tip of `main`. R13-Launch2 is where this history was extracted; R14,
+R14-Audit, R14-Launch, R14-Launch2, R14U1, R15, R15-Audit, R15-Launch and R15-Final have been folded in since, each with
+its own document, branch and tag.
 
 Each per-version document — not this page — is the acceptance criteria for its round: it states its contracts, its
 switches and its own limits.
 
 ## The last round recorded here
 
-**R13-Launch2** (`dc90fef`) is the last round recorded here: R13-Launch (`2c57ece`) on R13-Audit (`7fbdc6d`) on R13
-(`edd694a`), which sits on R12-Audit (`3854f34`), R12, R11U1-Audit and the selective content integration of upstream
-1.4.1 (`956904f`). R10 added controlled routing and the Venus tail, R11 experimental IQ kernels for Qwen3.6-35B-A3B,
-R11U1 the upstream 1.4.1 backend fixes plus a PS5 quarantine of the batch CPU-miss path, R11U1-Audit a defensive pass
-over the shader dedup, GGUF metadata, KLD and telemetry paths, R12 opt-in routed IQ integer tiles at 32 and 64
-positions, and R12-Audit dispatch and range preflight with a dense non-routed reference. R13 adds an opt-in IQ
-lookup-table locality experiment — the 512-entry `uint64` IQ2_XS grid cached once per group in LDS, the existing
-IQ3_XXS grid and the IQ4_XS packed two-nibble table enabled in PS5-only routed variants — plus allocation and
-quantization traces; its three follow-ups are audits, not new candidates: R13-Audit (FP16 GEMM alignment and stride,
-Q8 keys invalidated before a re-allocation, NaN-poisoned parity targets, per-format markers, pooled performance gates),
-R13-Launch (Q8 keys invalidated at graph boundaries, a tile-only comparison for the case where R12 wins and every LUT
-loses, an independent batch verifier, exact test counts instead of trusting Cargo's exit code) and R13-Launch2 (graph
-drop/clear, host readback, nesting and partially overlapping intra-buffer copies rejected before anything is
-recorded). Every R13 flag is off by default, R4 stays quarantined, multi-device batching and upstream's relaxed MoE
-test tolerances stay deferred, and **no new physical performance is claimed here**: the measured table in the README is
-still R1's, and the 8K/32K/64K IQ32 figures quoted there are physical **R11**. See [PS5-R10.md](PS5-R10.md),
-[PS5-R11.md](PS5-R11.md), [PS5-R11U1.md](PS5-R11U1.md), [PS5-R11U1-AUDIT.md](PS5-R11U1-AUDIT.md),
-[PS5-R12.md](PS5-R12.md), [PS5-R12-AUDIT.md](PS5-R12-AUDIT.md), [PS5-R13.md](PS5-R13.md),
-[PS5-R13-AUDIT.md](PS5-R13-AUDIT.md), [PS5-R13-LAUNCH.md](PS5-R13-LAUNCH.md) and
-[PS5-R13-LAUNCH2.md](PS5-R13-LAUNCH2.md) for exact evidence, scope and gates.
+**R15-Final** (`4f78592`) is the last round recorded here: R15-Launch (`d9ca0a0`) on R15-Audit (`de497d6`) on R15
+(`560df32`), which sits on R14U1 (`f676a15`), the R14 chain — R14-Launch2 (`a4e95a3`) on R14-Launch (`0531e8f`) on
+R14-Audit (`1884ffa`) on R14 (`e7cb297`) — and, beneath it, R13-Launch2 (`dc90fef`) and the eleven rounds before it.
+
+R14 is the dense Q5_K/Q6_K round: the 32- and 64-position dense shaders that already existed in R2 and R7 are selected
+for dense Q5_K and Q6_K only, and `--fixed-decode` with `--fixed-logits` turns decode into prescribed work with a full
+FP32 dump, so two arms can be compared on identical tokens instead of on free generation. Its three follow-ups are
+defensive, not candidates: R14-Audit (a context bound and KV reservation on the shared greedy path, a comparator that
+rebuilds the whole top-5 instead of trusting a claimed maximum, natural-generation prompt and vocab identity, exclusive
+reservation of the output paths, per-format dense/FP16 dispatch markers), R14-Launch (a staged KV resize published only
+after every copy and wait, and a bench-to-quality cross-check that makes the two arms certify each other) and
+R14-Launch2 (a failed flush retains its Vulkan allocation instead of retiring it, never-submitted command buffers
+freed, host writes rejected while a graph is recording, the F16 subnormal reference corrected). R14U1 then ports
+upstream 1.4.4 selectively — chat and serving compatibility, cgroup RAM detection, a conservative dense LoRA preflight,
+NVRTC search paths — and explicitly refuses the automatic Vulkan FP16 fallback, the `MemAvailable` preload, Bonsai 2,
+GigaChat4, PLE/QSA vision, slot persistence and the HIP/CUDA routes.
+
+R15 is the residency round, and it is an experiment contract rather than a speedup: `full`, `mailbox` and `partial`
+placement become explicit and a pool cap becomes selectable, so full-fast, full-mailbox and partial can be told apart
+before anyone touches arithmetic; `INCONCLUSIVE: RESIDENCY_UNAVAILABLE` and `INCONCLUSIVE: RESIDENCY_MISMATCH` are valid
+outcomes, not failures to hide. Its three audits harden that contract: R15-Audit (checked pool arithmetic, typed
+heap-budget errors preserved across candidate heaps, whole-layer first-fit reconstructed in Python, CPU expert/token
+pairs counted after the worker), R15-Launch (hits plus misses must equal decode-path tokens × MoE layers × top-k, the
+mailbox is read only after a completed forward whose token count agrees, repeat checks bound to the verified dump's
+hash, strict R15 refuses prompt-cache reuse and smaller-chunk retries) and R15-Final (per-step FP32 row hashes across
+repetitions, because `+0.0` and `-0.0` had passed whole-dump equality; evidence closure bound to SHA-256 and file
+identity; recursive rejection of duplicate JSON keys; the mailbox bulk read using the already checked token count).
+Every R14 and R15 flag is off by default, R4 stays quarantined, multi-device batching and upstream's relaxed MoE test
+tolerances stay deferred, and **no new physical performance is claimed here**: the measured table in the README is
+still R1's, and the 8K/32K/64K IQ32 figures quoted there are physical **R11**. See [PS5-R14.md](PS5-R14.md),
+[PS5-R14-AUDIT.md](PS5-R14-AUDIT.md), [PS5-R14-LAUNCH.md](PS5-R14-LAUNCH.md), [PS5-R14-LAUNCH2.md](PS5-R14-LAUNCH2.md),
+[PS5-R14U1.md](PS5-R14U1.md), [PS5-R15.md](PS5-R15.md), [PS5-R15-AUDIT.md](PS5-R15-AUDIT.md),
+[PS5-R15-LAUNCH.md](PS5-R15-LAUNCH.md), [PS5-R15-FINAL.md](PS5-R15-FINAL.md) and
+[PS5-R15-FINAL-AGENT.md](PS5-R15-FINAL-AGENT.md) for exact evidence, scope and gates. The R10–R13 chain keeps its own
+documents, listed at the end of this page and described row by row below.
 
 ## What the fork adds, round by round
 
@@ -58,8 +73,16 @@ still R1's, and the 8K/32K/64K IQ32 figures quoted there are physical **R11**. S
   verifier, exact test counts) and R13-Launch2 (rejected graph transitions that must not mutate anything). Nothing here
   is promoted: R13's own document asks for measure-before-adopt and freezes the line until the physical campaign runs,
   R12's cited physical numbers are R11's, and all of them come from their authors' console, not from this one.
+- **Dense and residency rounds R14 to R15-Final**, all default-off: dense Q5_K/Q6_K tile selection on top of the
+  existing R2/R7 shaders with fixed-work decode and full FP32 logit dumps (R14), the same round hardened end to end
+  (R14-Audit, R14-Launch, R14-Launch2), a selective port of upstream 1.4.4 that is neither a merge nor a version bump
+  (R14U1), and explicit `full`/`mailbox`/`partial` expert residency with a selectable pool cap so placement becomes a
+  controlled variable instead of an accident (R15), plus the three audits that turn its evidence into a contract
+  (R15-Audit, R15-Launch, R15-Final). None of them is promoted and none of them measured anything on the console: the
+  R14 docs argue from a physical R13 report, R15's hypothesis is an association it explicitly refuses to call a cause,
+  and the missions that would settle both are written as launch scripts and have not run.
 
-## PS5 versions R1–R13-Launch2
+## PS5 versions R1–R15-Final
 
 | version | tag | what it adds | opt-in switches |
 |---|---|---|---|
@@ -85,11 +108,23 @@ still R1's, and the 8K/32K/64K IQ32 figures quoted there are physical **R11**. S
 | R13-Audit | `ps5-r13-audit` | defensive pass: 16-byte alignment and stride checks on the FP16 GEMM with checked dense spans, Q8 cache key invalidated before a re-allocation or a failed quantization, NaN-poisoned parity targets compared against the dense non-routed oracle, per-format routed markers rejecting mixed geometries, seven-record LDS preflight, pooled and per-pair ≥3% with ≥95% worst shape, swap fingerprint in the telemetry | none added; an additional allocation-lookup cost has to be measured, and the R6 fingerprint files need regenerating for the new schema |
 | R13-Launch | `ps5-r13-launch` | launch gate: Q8 keys invalidated at graph boundaries including replay and a discarded recording, scratch growth rejected while recording and forcing re-record afterwards, `--lut off --base-tile 0 --tile 32\|64` for the case where R12 wins and every LUT loses, `verify-r11u1-batch.py` as an independent batch verifier, positive exact test counts instead of trusting Cargo's exit code, R7 and graph regressions ahead of the 9 072 parity cases | none added; two extra mutex acquisitions per graph boundary and a re-record on scratch growth can cost time |
 | R13-Launch2 | `ps5-r13-launch2` | state transitions: `graph_drop`/`graph_clear` rejected inside a recording or a batch with the map entry removed only after a successful `flush`, `dtoh` rejected before any command is recorded in a graph or batch, nested batch rejected before the outer flag changes, nested graph rejected before the enclosing Q8 keys are invalidated, partially overlapping intra-buffer `dtod` rejected (identical regions are no-ops) | none added; previously accepted unsupported calls are now rejected, and `dtod` is not a `memmove` |
+| R14 | `ps5-r14` | dense Q5_K/Q6_K tiles: the 32- and 64-position dense shaders that already existed in R2/R7 are selected for dense Q5_K and Q6_K only (Q8_0 untouched, cooperative/routed/FP16 paths keep their selection), with z=1 and no split-K; plus `--fixed-decode` (exactly `tg` prescribed continuation tokens from the same tokenized sequence, no EOS stop, predictions must match across arms) and `--fixed-logits` (full FP32 dump after prefill and every forced step, exact byte length and SHA-256). Research only: physical shader identity and any speedup are unproven | `STRATA_PS5_R14_DENSE_TILE=0\|32\|64`, `STRATA_PS5_R14_DENSE_TYPE=q5\|q6\|both` |
+| R14-Audit | `ps5-r14-audit` | launch hardening: the shared greedy path gains the context bound and `kv_need` reservation that `step` and `verify_run` already had, the FP32 comparator rebuilds all five IDs and logprobs with FP64 summation and `total_cmp` tie ordering instead of trusting a claimed maximum, natural generation gets prompt IDs and vocabulary bounds, output paths are reserved exclusively, dense Q5/Q6 and FP16 fallback markers are recorded in a per-device atomic bitset, model/shard/binary stat identities are checked around each child, and the dense parity shell rejects duplicate Cargo results and malformed LDS lines | `STRATA_PS5_R14_TRACE=1` (set by the R14 executors) |
+| R14-Launch | `ps5-r14-launch` | dynamic KV resize reordered — validate and allocate every replacement, sync, retire graphs with the old buffers alive, copy, sync, then publish buffers and capacity — so a failed step before publication leaves the old state intact; an optional quality `--bench-reference` that replays the original A/B/B/A records, settings, identities, prompt, prescribed tokens, predictions and top-5, and sets `greedy_cross_validated` only afterwards; an ignored physical two-slot KV growth test | none added; `--bench-reference DIR` and `test-r14-audit.sh --kv-growth` are the new entry points |
+| R14-Launch2 | `ps5-r14-launch2` | conservative retirement: a failed `flush` retains the Vulkan allocation, device reference and imported host pages and prints a marker instead of retiring (an intentional leak — stop and restart the process), never-submitted command buffers are freed on failed `begin`/`end`, `htod` is rejected while a graph records before `step_pos` moves, KV slot indices are validated and shrinking with `keep=true` is rejected, the raw-logits hash covers the bytes actually checked with before/after identity, and the `f16tz` subnormal reference now corrects to signed zero | none added; retirement failure, partially recorded operations and KV shrink-with-keep are now rejected |
+| R14U1 | `ps5-r14u1` | selective upstream alignment with 1.4.4 — not a merge and not a version bump: developer-role and Qwen thinking mapping, Messages API thinking blocks and streaming signatures, `/props` under the existing auth plus cgroup RAM detection, a conservative dense LoRA preflight with independent parallel rows keeping the fork's FP32 accumulation, and NVRTC search paths. Refused on purpose: the automatic Vulkan FP16 fallback, the `MemAvailable` preload, Bonsai 2 PTQ1_0, GigaChat4, PLE/QSA vision, slot persistence, the integer-trellis default and the HIP/CUDA routes | none added; the LoRA guard and cgroup RAM detection change behaviour where they apply |
+| R15 | `ps5-r15` | controlled MoE residency: exact full placement on the fast path, the same placement forced through the mailbox, or an explicit partial budget — plus a cap that groups whole layers of equal slot size into logical pools — so placement becomes a variable before arithmetic is touched; allocation plan and residency records carry exact bytes, pool geometry and device-table readback at both boundaries; `INCONCLUSIVE: RESIDENCY_UNAVAILABLE` and `INCONCLUSIVE: RESIDENCY_MISMATCH` are valid outcomes | `STRATA_PS5_R15_RESIDENCY=full\|mailbox\|partial`, `STRATA_PS5_R15_POOL_MB=512\|1024\|2048`, `STRATA_EXPERT_MB` (explicit partial budget) |
+| R15-Audit | `ps5-r15-audit` | defended residency contract: unsupported regimes, MTP/ngram, R4 prefill and a pool cap without a regime rejected before the loader can adjust them; checked slot size, count and byte bounds, exact integer proportional capacity and ownership validated in both directions before readback; typed heap-budget rejections preserved across candidate heaps and one failed probe is not an allocation failure; whole-layer first-fit geometry reconstructed in Python; CPU expert/token pairs counted after the worker and before DONE; evidence and input identity validated around comparisons | none added; a pool cap without a regime and an all-zero placement are now errors |
+| R15-Launch | `ps5-r15-launch` | exact causal coverage: `prefill_pairs`/`decode_tokens`/`top_k` require hits + misses to equal decode-path tokens × MoE layers × top-k with one top-k across arms; the mailbox is read only after a completed forward whose REQ and token count agree, with unique in-range experts matching host placement and DONE checked for rows with misses; repeat and row-difference checks bind to the SHA-256 of the already verified logits; strict R15 refuses prompt-cache reuse and automatic smaller-chunk retries; the buffer-retirement marker outranks a missing residency record | none added |
+| R15-Final | `ps5-r15-final` | launch freeze: strict R14 quality compares per-workload, per-step FP32 row hashes across repetitions because a `+0.0`/`-0.0` repeat had passed whole-dump equality; log and JSON inspections bind to SHA-256 and file identity, revalidated before success, with `artifact_sha256` emitted for successful strict and causal campaigns; duplicate JSON keys are rejected recursively in all three residency records; the mailbox bulk read uses the token count that was already checked and rechecks REQ/NTOK after a fence | none added; strict bench references produced before this round must be rerun, and legacy references are unchanged |
 
-The chain is cumulative in code but not in evidence: R11U1, R12, R13 and the five audit/launch passes were each
-prepared without a toolchain or a console, so validate them in a separate worktree before adopting anything, and R13's
-own launch document freezes the line until the physical campaign comes back — no R14 until results are received. What
-did reach a console is the physical **R11** campaign, now archived in
+The chain is cumulative in code but not in evidence: R11U1 through R13-Launch2 were each prepared without a toolchain or
+a console, and R14 through R15-Final were prepared with a real offline compiler but **no Vulkan device and no console** —
+so validate any of them in a separate worktree before adopting anything. R13's launch document froze the line until the
+physical campaign came back and the R14 documents inherit that freeze; R15 then turns it into its subject, because one
+of 152 full-resident 64K runs lost 1 026 of 10 240 experts after a heap-budget rejection, fell back about 10 % and
+changed four forced-decode predictions — an association its own document refuses to call a cause. What did reach a
+console is the physical **R11** campaign, now archived in
 [validation-r12/physical-r11-results.md](validation-r12/physical-r11-results.md) — its IQ32 runs at 8K, 32K
 and 64K completed, and its combined arm is recorded `NOT_RUN_NO_COMPATIBLE_FINALISTS`. Earlier checkpoints remain
 reconstructible.
@@ -101,48 +136,65 @@ Per-version documentation: [PS5.md](PS5.md) (R1), [PS5-R2.md](PS5-R2.md),
 [PS5-R9.md](PS5-R9.md), [PS5-R10.md](PS5-R10.md), [PS5-R11.md](PS5-R11.md),
 [PS5-R11U1.md](PS5-R11U1.md), [PS5-R11U1-AUDIT.md](PS5-R11U1-AUDIT.md),
 [PS5-R12.md](PS5-R12.md), [PS5-R12-AUDIT.md](PS5-R12-AUDIT.md), [PS5-R13.md](PS5-R13.md),
-[PS5-R13-AUDIT.md](PS5-R13-AUDIT.md), [PS5-R13-LAUNCH.md](PS5-R13-LAUNCH.md) and
-[PS5-R13-LAUNCH2.md](PS5-R13-LAUNCH2.md), each with its contracts, its flags and its own limits.
+[PS5-R13-AUDIT.md](PS5-R13-AUDIT.md), [PS5-R13-LAUNCH.md](PS5-R13-LAUNCH.md),
+[PS5-R13-LAUNCH2.md](PS5-R13-LAUNCH2.md), [PS5-R14.md](PS5-R14.md), [PS5-R14-AUDIT.md](PS5-R14-AUDIT.md),
+[PS5-R14-LAUNCH.md](PS5-R14-LAUNCH.md), [PS5-R14-LAUNCH2.md](PS5-R14-LAUNCH2.md), [PS5-R14U1.md](PS5-R14U1.md),
+[PS5-R15.md](PS5-R15.md), [PS5-R15-AUDIT.md](PS5-R15-AUDIT.md), [PS5-R15-LAUNCH.md](PS5-R15-LAUNCH.md),
+[PS5-R15-FINAL.md](PS5-R15-FINAL.md) and [PS5-R15-FINAL-AGENT.md](PS5-R15-FINAL-AGENT.md), each with its contracts,
+its flags and its own limits.
 
 ## Branches and tags
 
 | ref | what it is |
 |---|---|
-| `main` (at extraction) | **R13-Launch2**, `dc90fef`; everything below is already an ancestor of it. `main` has since moved to R14-Launch2 (`a4e95a3`), documented separately in [PS5-R14.md](PS5-R14.md) |
+| `main` | **R15-Final**, `4f78592`; every round on this page is an ancestor of it |
 | `ps5/r10`, `ps5/r11`, `ps5/r11u1`, `ps5/r11u1-audit`, `ps5/r12`, `ps5/r12-audit` | one branch per later delta, each merged fast-forward into `main` and each with its own document; the four latter ones carry tags `ps5-r11u1`, `ps5-r11u1-audit`, `ps5-r12` and `ps5-r12-audit`, while R10 has **no tag** — rebuild it from `ps5/r10` (`51b1d46`) |
 | `ps5/r13`, `ps5/r13-audit`, `ps5/r13-launch`, `ps5/r13-launch2` | the R13 chain, each step merged fast-forward into `main` with its own document and its own tag (`ps5-r13` `edd694a`, `ps5-r13-audit` `7fbdc6d`, `ps5-r13-launch` `2c57ece`, `ps5-r13-launch2` `dc90fef`) |
+| `ps5/r14`, `ps5/r14-audit`, `ps5/r14-launch`, `ps5/r14-launch2` | the R14 dense chain, each step merged fast-forward into `main` with its own document and its own tag (`ps5-r14` `e7cb297`, `ps5-r14-audit` `1884ffa`, `ps5-r14-launch` `0531e8f`, `ps5-r14-launch2` `a4e95a3`) |
+| `ps5/r14u1` | the selective upstream 1.4.4 alignment, merged fast-forward, tag `ps5-r14u1` (`f676a15`); it is neither a merge of upstream nor a version bump |
+| `ps5/r15`, `ps5/r15-audit`, `ps5/r15-launch`, `ps5/r15-final` | the R15 residency chain, each step merged fast-forward into `main` with its own document and its own tag (`ps5-r15` `560df32`, `ps5-r15-audit` `de497d6`, `ps5-r15-launch` `d9ca0a0`, `ps5-r15-final` `4f78592`) |
 | `ps5-r1` … `ps5-r6` | one tag per PS5 version; each checkpoint stays reconstructible without being re-derived |
 | `ps5-r6u1` | the R6U1 merge (annotated) |
 | `ps5-r7`, `ps5-r7-venus`, `ps5-r7-venus-v2`, `ps5-r8`, `ps5-r9` | one tag per later delta, each with its own branch (`ps5/r7` … `ps5/r9`) and its own document; they arrived as git bundles and were merged fast-forward, so their commit hashes are the authors' |
 | `feat/expert-cache-prefill-protect` | `b7b832b`, the prefill-protect change alone (the upstream PR branch, pushed as `upstream/pr-108`), kept free of the PS5 port so the PR does not carry it |
-| upstream source archives | `260a11c9` (1.4.0), R6U1 merge base; `956904f` (1.4.1), R11U1 comparison target |
+| upstream source archives | `260a11c9` (1.4.0), R6U1 merge base; `956904f` (1.4.1), R11U1 comparison target; `639d4fd` (after 1.4.4, `0d1db60`), R14U1 comparison target |
 
 The tags above rebuild any earlier point (`git switch --detach ps5-r3`, `bash tools/ps5/build.sh`, measure).
 
 ## Switch semantics
 
-Every R2–R13 switch is off by default — most later ones are read only as the literal `1`, with four exceptions:
+Every R2–R15 switch is off by default — most later ones are read only as the literal `1`, with these exceptions:
 `STRATA_PS5_R9_MODE` takes `shadow`, `legacy` or `contract` and is off when empty, `STRATA_PS5_R12_IQ_INT_TILE` takes
 `32` or `64` and falls back to off on any other value, `STRATA_PS5_R13_LUT` takes `iq2`, `int` or `all` and is off when
-unset or set to anything else (IQ2 needs `STRATA_PS5_R11_IQ32=1`), and the R11 register-pressure screens
-(`STRATA_PS5_R11_GEMV_RPW`, `STRATA_PS5_R11_DOWN_RPW`) accept only `0/1/2/4/8`. A plain build is therefore R1 behaviour
-plus upstream. `STRATA_SCALAR` overrides the new F16/BF16 CPU kernels, `STRATA_PS5_R4_RESEARCH=1` is still required to
-touch the quarantined R4 hybrid scheduler and the file-backed import, and `STRATA_PS5_R12_BOUNDARY_TRACE=1` is a
-research-only tracer: it refuses to run unless `STRATA_PS5_R10_ROUTES` is `record` or `replay` on a single-device R9
-prefill, it is enabled only in the instrumented arms of `test-r10.sh`, and its timings are not benchmarks. R13's LUT
-selector needs the `ps5-r2` shaders, a wave32 non-cooperative device and a reported 64 KiB of LDS; below that, or when
-the specialized pipeline exceeds the real limit, dispatch falls back to the exact corresponding non-LUT kernel rather
-than to another contract, and `STRATA_PS5_R13_MEM_TRACE` / `STRATA_PS5_R13_QUANT_TRACE` are diagnostics that must not
-be left on for a timed run.
+unset or set to anything else (IQ2 needs `STRATA_PS5_R11_IQ32=1`), the R11 register-pressure screens
+(`STRATA_PS5_R11_GEMV_RPW`, `STRATA_PS5_R11_DOWN_RPW`) accept only `0/1/2/4/8`, `STRATA_PS5_R14_DENSE_TILE` takes
+`0/32/64` and aborts on anything else (`STRATA_PS5_R14_DENSE_TYPE` takes `q5`, `q6` or `both` and is inert at tile 0),
+and the R15 residency triple is explicit or absent: `STRATA_PS5_R15_RESIDENCY` takes `full`, `mailbox` or `partial`
+and aborts on an unknown value, absence meaning the untouched legacy path; `STRATA_PS5_R15_POOL_MB` takes `512`, `1024`
+or `2048` and is rejected without a regime, and `partial` additionally demands a positive `STRATA_EXPERT_MB` below the
+full byte count. A plain build is therefore R1 behaviour plus upstream. `STRATA_SCALAR` overrides the new F16/BF16 CPU
+kernels, `STRATA_PS5_R4_RESEARCH=1` is still required to touch the quarantined R4 hybrid scheduler and the file-backed
+import, and `STRATA_PS5_R12_BOUNDARY_TRACE=1` is a research-only tracer: it refuses to run unless `STRATA_PS5_R10_ROUTES`
+is `record` or `replay` on a single-device R9 prefill, it is enabled only in the instrumented arms of `test-r10.sh`, and
+its timings are not benchmarks. R13's LUT selector needs the `ps5-r2` shaders, a wave32 non-cooperative device and a
+reported 64 KiB of LDS; below that, or when the specialized pipeline exceeds the real limit, dispatch falls back to the
+exact corresponding non-LUT kernel rather than to another contract, and `STRATA_PS5_R13_MEM_TRACE` /
+`STRATA_PS5_R13_QUANT_TRACE` are diagnostics that must not be left on for a timed run. R14's dense selector also needs
+the `ps5-r2` shaders, a wave32 non-cooperative device and the PS5 profile, rejects conflicting R2/R7 dense flags, and
+`STRATA_PS5_R14_TRACE=1` is a campaign marker set by the R14 executors — a legitimate FP16 fallback makes that campaign
+inconclusive rather than passing. R15's strict regimes require PS5 Vulkan, fixed expert placement, one device, no MTP or
+ngram speculation and no R4 prefill; a retirement-failure marker means stop and restart the process, never retry.
 
 ## Validation status
 
-R13-Launch2: the offline chain runs here and passes (`test-r13-audit.sh --offline`, which is the four R13 checkers plus
-the R12 audit suite and `check-r6.py`); Rust compilation, shader validation, the 9 072 routed parity cases, the two
-graph regressions and every physical measurement are pending. R13's own gates (the LDS budget test, 648 IQ2 cases per
-arm, 1296 integer cases across three geometries per LUT arm, the R12 tile selection first, then the pooled ≥3% with no
-phase below −5%) have not been executed either. The archived R11 physical campaign is still the newest console evidence
-in the tree. The bullets below describe each report at its original preparation date, not a cumulative physical status:
+R15-Final: the offline chain runs and passes — `check-r15.py` (15 cases, including duplicate JSON keys, a signed-zero
+repeat divergence and a mutated already-inspected result) and 21 selected `check-r14.py` cases, with the full R14 suite
+left for the console. The inherited gates below were re-run in the authors' environments with a real offline Rust
+1.100.0, but **nothing about R14 or R15 has been compiled on the console, validated as SPIR-V on the device or
+measured**: the 498-geometry dense parity arms, the KV growth and context-limit tests, the FULL/MAILBOX/PARTIAL arms, the
+pool-capacity and allocation-parity probes, the 64K quality and performance runs and fat LTO are all pending. The
+archived R11 physical campaign is still the newest console evidence in the tree. The bullets below describe each report
+at its original preparation date, not a cumulative physical status:
 
 - **R6U1 was not compiled, not GLSL/SPIR-V validated, not run and not benchmarked** in the environment that prepared
   it. Its own logs (`docs/validation-r6u1/`) record PASS for the independent C SIMD check, the R2–R5 Python
@@ -180,6 +232,29 @@ in the tree. The bullets below describe each report at its original preparation 
   campaign that is not counted. The shader compile, the LDS budget test, the 9 072 routed parity cases, both graph
   regressions and the batch quarantine all need the console, and nothing here compiled a single line of Rust or
   created a Vulkan pipeline.
+- **R14 and its audits were prepared without a console**, and the R14 documents say so. R14, R14-Audit and R14-Launch2
+  ran Python and C only: `check-r14.py` at 11 cases at R14, 18 at R14-Audit, 20 at R14-Launch and 23 at R14-Launch2,
+  14 648 dense geometry checks and 936 rejected marker mutations, over a fixed/natural/quality mock, a full raw-dump
+  validator and the performance/profiling gates, with logs in `docs/validation-r14/`, `docs/validation-r14-audit/` and
+  `docs/validation-r14-launch2/`. R14-Launch is the first round in this series whose own environment had a real
+  toolchain: its logs record **248 Rust tests passed and 8 ignored**, **90 SPIR-V modules validated**, 104 inherited
+  Python cases and 20 R14 Python cases — with thin LTO, opt-level 1 and **no Vulkan device**. R14-Launch2 added one
+  Rust test and three Python cases on top (249 passed / 10 ignored, 127 Python) and kept the `f16tz` boundary
+  reproduction as a CPU reference, not a GPU conversion measurement. None of it is console evidence: the 498-geometry
+  dense parity arms, the two-slot KV growth test, the context-limit test and the whole campaign in
+  [PS5-R14.md](PS5-R14.md) run only there.
+- **R14U1 was checked, not run**: `cargo check --offline --locked --release --features ps5-r2 --tests` passed, and 290
+  Rust tests (7 ignored) plus 23 Python cases passed with LTO disabled and opt-level 1, including the `/props`
+  wrong-key rejection. Several inherited tests return early without a GPU, models or the CUDA toolkit, so this is not
+  physical execution, and the delta makes no performance claim.
+- **R15 to R15-Final were prepared the same way**, without a Vulkan device: offline Rust 1.100.0 `cargo check` and
+  Python only — `check-r15.py` at 15 cases plus the mock orchestrator and evidence tests, with the R14 suite alongside,
+  and logs in `docs/validation-r15/`, `docs/validation-r15-audit/`, `docs/validation-r15-launch/` and
+  `docs/validation-r15-final/`. The logs keep the failures too: an inherited-copy setup failure and a `cargo check`
+  rebuild timeout at R15-Audit and R15-Launch respectively, and the 295 Rust / 140 Python tests quoted at R15-Launch are
+  historical, not rerun at R15-Final. The physical mission in
+  [PS5-R15-FINAL-AGENT.md](PS5-R15-FINAL-AGENT.md) — capacity probes per pool cap, allocation parity, FULL/MAILBOX/PARTIAL
+  at 8K and 64K, GPU/CPU visibility, quality and performance — has not run, and a skipped `#[ignore]` test is not a PASS.
 
 What is still open is written down rather than implied: the A/B/B/A plan, the acceptance criteria, the mixed-KV
 quality question and the unresolved `attn_merge` / TurboQuant / MoE shared-flag risks are in
@@ -196,7 +271,14 @@ deferred multi-device batching in [PS5-R11U1.md](PS5-R11U1.md) and
 modes, then the combination, then quality and long contexts) in [PS5-R13.md](PS5-R13.md), the audit's
 measure-the-allocation-cost warning in [PS5-R13-AUDIT.md](PS5-R13-AUDIT.md), and the launch/final gates and
 the "no R14 until results are received" freeze in [PS5-R13-LAUNCH.md](PS5-R13-LAUNCH.md) and
-[PS5-R13-LAUNCH2.md](PS5-R13-LAUNCH2.md). Those documents, not this page, are the acceptance criteria. The
+[PS5-R13-LAUNCH2.md](PS5-R13-LAUNCH2.md). R14 keeps the same discipline: the dense selection gates and the "do not
+claim speedup or promotion before physical evidence" line are in [PS5-R14.md](PS5-R14.md), the hardened evidence
+contract in [PS5-R14-AUDIT.md](PS5-R14-AUDIT.md) and [PS5-R14-LAUNCH.md](PS5-R14-LAUNCH.md), the retirement and
+rejection rules in [PS5-R14-LAUNCH2.md](PS5-R14-LAUNCH2.md), and what upstream was and was not taken in
+[PS5-R14U1.md](PS5-R14U1.md). R15 is no different: the residency hypothesis is in [PS5-R15.md](PS5-R15.md), the contract
+that makes it testable in [PS5-R15-AUDIT.md](PS5-R15-AUDIT.md) and [PS5-R15-LAUNCH.md](PS5-R15-LAUNCH.md), the physical
+mission with its BLOCKED-not-PASS rule in [PS5-R15-FINAL-AGENT.md](PS5-R15-FINAL-AGENT.md) and the launch freeze in
+[PS5-R15-FINAL.md](PS5-R15-FINAL.md). Those documents, not this page, are the acceptance criteria. The
 historical fork report is preserved verbatim in
 [archive/PS5-fork-612c3c9-README.md](archive/PS5-fork-612c3c9-README.md), with its R1 measurements, and its
 own report in `docs/archive/PS5-fork-612c3c9-R1-report.md`.
