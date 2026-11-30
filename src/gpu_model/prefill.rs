@@ -841,7 +841,7 @@ impl GpuModel<'_> {
                             eprintln!("R11U1_BATCH layer={il} rows={t} staged={} cpu={}", missed.len(), selected.len());
                         }
                     }
-                    cache.r15_prefill(missed.len(), selected.len());
+                    cache.r15_prefill(missed.len(), selected.len(), ids.len());
                     let cpu = if !selected.is_empty() {
                         let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
                         Some((selected, hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))

@@ -20,7 +20,7 @@ pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: us
 pub struct LayerExperts {
     pub pool: usize,
     pub mats: [Mat; 3],
-    table: Vec<i32>,
+    pub(crate) table: Vec<i32>,
     pub table_dev: Buf,
 }
 
@@ -108,6 +108,7 @@ pub struct ExpertCache {
     pub swaps: usize,
     residency: Residency,
     r15_staged: std::cell::Cell<usize>,
+    r15_prefill_pairs: std::cell::Cell<usize>,
     r15_cpu_prefill: std::cell::Cell<usize>,
 }
 
@@ -221,7 +222,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, residency, r15_staged: Default::default(), r15_cpu_prefill: Default::default() };
+        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, residency, r15_staged: Default::default(), r15_prefill_pairs: Default::default(), r15_cpu_prefill: Default::default() };
         // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
         order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
@@ -325,13 +326,14 @@ impl ExpertCache {
         }
         Ok(())
     }
-    pub fn r15_prefill(&self, staged: usize, cpu: usize) {
+    pub fn r15_prefill(&self, staged: usize, cpu: usize, pairs: usize) {
         if self.r15_active() {
+            self.r15_prefill_pairs.set(self.r15_prefill_pairs.get().saturating_add(pairs));
             self.r15_staged.set(self.r15_staged.get().saturating_add(staged));
             self.r15_cpu_prefill.set(self.r15_cpu_prefill.get().saturating_add(cpu));
         }
     }
-    pub fn r15_prefill_counts(&self) -> (usize, usize) { (self.r15_staged.get(), self.r15_cpu_prefill.get()) }
+    pub fn r15_prefill_counts(&self) -> (usize, usize, usize) { (self.r15_staged.get(), self.r15_cpu_prefill.get(), self.r15_prefill_pairs.get()) }
 
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
@@ -509,7 +511,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, residency: Residency::Legacy, r15_staged: Default::default(), r15_cpu_prefill: Default::default() };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, residency: Residency::Legacy, r15_staged: Default::default(), r15_prefill_pairs: Default::default(), r15_cpu_prefill: Default::default() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));

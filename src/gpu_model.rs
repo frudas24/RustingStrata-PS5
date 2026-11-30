@@ -28,6 +28,18 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
     (routing.len() - misses, misses)
 }
 
+/// Check the actual mailbox rows against the immutable host placement before
+/// interpreting counters. The caller has already waited for the GPU forward.
+fn r15_check_route(r: &[(i32, f32, i32)], nt: usize, k: usize, table: &[i32]) -> anyhow::Result<()> {
+    ensure!(nt.checked_mul(k) == Some(r.len()) && k > 0, "R15 incorrect mailbox routing length");
+    for (i, &(id, weight, slot)) in r.iter().enumerate() {
+        ensure!(id >= 0 && table.get(id as usize) == Some(&slot) && weight.is_finite(),
+            "R15 invalid mailbox expert, weight or slot: {id}, {weight}, {slot}");
+        ensure!(!r[i / k * k..i].iter().any(|row| row.0 == id), "R15 duplicate routed expert {id}");
+    }
+    Ok(())
+}
+
 /// The decode attention `gq_min` for `nt` tokens from position `pos`. The kernels pick the regime per token; when all
 /// tokens fall on one side of ATT_GQA_MIN, i32::MAX (one head per block) or 0 (GQA) gives the same result and lets the
 /// backend launch only the kernel that works.
@@ -3635,6 +3647,7 @@ impl<'a> GpuModel<'a> {
     /// Whether this part's experts are all in VRAM and the backend takes `mb = 0`: no worker request, no mailbox
     /// write or read, no `record`, no `adapt` (issue #34 R2). Recomputed on every call (after the load and after every
     /// `adapt`), so the flag can never disagree with the placement tables.
+    pub fn r15_top_k(&self) -> usize { self.m.cfg.n_expert_used }
     pub fn r15_cpu_pairs(&self) -> Option<u64> { self.worker.as_ref()?.r15_computed_pairs() }
 
     pub fn expert_fast_path(&self) -> bool {
@@ -3791,7 +3804,11 @@ impl<'a> GpuModel<'a> {
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
                 if fast { self.hits += k * nt; continue; }
-                let r = w.routing(il);
+                let r = if cache.r15_active() {
+                    let rows = w.r15_routing(il, nt)?;
+                    r15_check_route(&rows, nt, k, &cache.layer(il).unwrap().table)?;
+                    rows
+                } else { w.routing(il) };
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
@@ -3926,4 +3943,20 @@ mod tests {
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
     if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+}
+
+#[cfg(test)]
+mod r15_route_tests {
+    use super::r15_check_route;
+    #[test]
+    fn rejects_stale_or_inconsistent_mailbox_rows() {
+        let table = [0, -1, 2];
+        let ok = [(0, 0.5, 0), (1, 0.5, -1)];
+        assert!(r15_check_route(&ok, 1, 2, &table).is_ok());
+        assert!(r15_check_route(&ok, 2, 2, &table).is_err());
+        assert!(r15_check_route(&[ok[0], ok[0]], 1, 2, &table).is_err());
+        for row in [(-1, 0.5, 0), (3, 0.5, 0), (0, 0.5, -1), (1, 0.5, 2), (0, f32::NAN, 0)] {
+            assert!(r15_check_route(&[row, ok[1]], 1, 2, &table).is_err());
+        }
+    }
 }

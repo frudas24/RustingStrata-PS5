@@ -21,7 +21,7 @@ PARTIAL_MB = 600
 def evidence(mode='full'):
     full=mode!='partial'
     p=dict(mode=mode,resident=4 if full else 3,total=4,fast=mode=='full',pools=[[SLOT,SLOT*(4 if full else 3),4 if full else 3]],layers=[dict(pool=0,slots=[0,1]),dict(pool=0,slots=[2,3 if full else -1])])
-    e=dict(placement=copy.deepcopy(p),hits=16,misses=0 if full else 2,swaps=0,mailbox_writes=0 if mode=='full' else 2,mailbox_reads=0 if mode=='full' else 8,staged_prefill_experts=0 if full else 3,cpu_prefill_experts=0,cpu_decode_pairs=0 if full else 2,worker_resumes=0)
+    e=dict(placement=copy.deepcopy(p),hits=16 if full else 14,misses=0 if full else 2,swaps=0,mailbox_writes=0 if mode=='full' else 2,mailbox_reads=0 if mode=='full' else 8,staged_prefill_experts=0 if full else 3,cpu_prefill_experts=0,cpu_decode_pairs=0 if full else 2,worker_resumes=0,prefill_pairs=256,decode_tokens=4,top_k=2)
     return p,e
 
 
@@ -83,7 +83,35 @@ class Residency(unittest.TestCase):
         # Different pool sizes (two layers in pool 1) do permit zero versus one slot.
         p['total']=6;p['pools'][1]=[2<<20,2<<20,1];p['layers'].append(dict(pool=1,slots=[-1,-1]));e['placement']=copy.deepcopy(p)
         alloc.update(full_bytes=10<<20,pools=[[1<<20,2],[2<<20,4]])
+        e.update(hits=22,prefill_pairs=384)
         self.assertEqual(r.validate(log(p,e,alloc),'partial',partial_mb=3)['resident'],1)
+
+    def test_exact_work_coverage(self):
+        p,e=evidence('mailbox')
+        r.validate(log(p,e),'mailbox',expected_work=(64,4))
+        for changes in (dict(hits=12), dict(decode_tokens=3,hits=12), dict(prefill_pairs=252),
+                        dict(mailbox_reads=7),dict(top_k=1,hits=8,prefill_pairs=128)):
+            bad={**e,**changes}
+            # A different but internally consistent top-k is checked across arms, not by the per-arm workload.
+            if changes.get('top_k')==1:
+                other=r.validate(log(p,bad),'mailbox',expected_work=(64,4))
+                with self.assertRaises(ValueError):r.same(r.validate(log(p,e),'mailbox'),other)
+            else:
+                with self.assertRaises(ValueError):r.validate(log(p,bad),'mailbox',expected_work=(64,4))
+        self.assertEqual(r.fixed_work(dict(pp=[16,32,512],tg=3,reps=2)),(1088,50))
+        with self.assertRaisesRegex(ValueError,'retirement'):
+            r.validate('Vulkan buffer retirement failed;','full')
+
+    def test_raw_rechecks_bound_to_verified_digest(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            a,b=Path(d)/'a',Path(d)/'b';x=struct.pack('<3f',1,2,0.);y=struct.pack('<3f',1,2,-0.)
+            a.write_bytes(x*4);b.write_bytes(x*4);sha=hashlib.sha256(x*4).hexdigest()
+            c.repeat_rows(a,3,1,2,sha)
+            c.differences(a,b,3,1,2,(sha,sha))
+            b.write_bytes(y*4)
+            with self.assertRaisesRegex(c.r6.Reject,'raw evidence changed'):c.repeat_rows(b,3,1,2,sha)
+            with self.assertRaisesRegex(c.r6.Reject,'raw evidence changed'):c.differences(a,b,3,1,2,(sha,sha))
 
     def test_placement_drift(self):
         p,e=evidence();e['placement']['layers'][0]['slots'].reverse()
@@ -123,6 +151,7 @@ class Residency(unittest.TestCase):
             for path in (model,binary,corpus):path.write_bytes(b'x')
             def run(cmd,env,path,*_):
                 mode=env['STRATA_PS5_R15_RESIDENCY'];iq=int(env['STRATA_PS5_R12_IQ_INT_TILE']);p,e=evidence(mode)
+                e.update(decode_tokens=2,hits=8-e['misses'],mailbox_reads=0 if mode=='full' else 4)
                 if env['STRATA_PS5_R15_POOL_MB']=='512' and mode=='full':
                     p['pools']=[[SLOT,2*SLOT,2],[SLOT,2*SLOT,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
                 marks=r14.dense_marks(0,'both')|r14.r13.expected(iq,'off')
@@ -160,6 +189,7 @@ class Residency(unittest.TestCase):
                 self.assertEqual(env['STRATA_PS5_R15_RESIDENCY'],'full')
                 self.assertEqual(env['STRATA_PS5_R15_POOL_MB'],'512')
                 p,e=evidence();p['pools']=[[SLOT,2*SLOT,2],[SLOT,2*SLOT,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
+                e['prefill_pairs']=65024*2*4
                 path.write_text('PS5 profile: GTT true, mapped upload true\nPS5 fresh weights: mapped 1 bytes, staged 1 bytes\n'+log(p,e,plan(cap=512))+fixture.text(r14.dense_marks(tile,'both')|r14.r13.expected(iq,'off')))
                 rec=fixture.record();rec['model']['path']=str(model)
                 rate=115 if tile else 100;rec['results'][0]['prefill_tok_s']=dict(min=rate,mean=rate,max=rate)

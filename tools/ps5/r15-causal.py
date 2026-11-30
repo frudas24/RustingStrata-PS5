@@ -30,14 +30,18 @@ def raw_rows(path,nv,rows):
         r6.require(not f.read(1),'oversized logits')
 
 
-def repeat_rows(path,nv,tg,reps):
-    hashes=[hashlib.sha256(b).hexdigest() for b in raw_rows(path,nv,(tg+1)*reps)]
+def repeat_rows(path,nv,tg,reps,expected_sha=None):
+    stamp=r14.stat_identity([path]); digest=hashlib.sha256(); hashes=[]
+    for b in raw_rows(path,nv,(tg+1)*reps):
+        digest.update(b); hashes.append(hashlib.sha256(b).hexdigest())
+    r6.require(r14.stat_identity([path])==stamp and (expected_sha is None or digest.hexdigest()==expected_sha), 'raw evidence changed during repeat verification')
     r6.require(all(hashes[i:i+tg+1]==hashes[:tg+1] for i in range(0,len(hashes),tg+1)), 'within-arm FP32 repeat divergence')
 
 
-def differences(a,b,nv,tg,reps):
-    rows=(tg+1)*reps; out=[]
+def differences(a,b,nv,tg,reps,expected_sha=None):
+    rows=(tg+1)*reps; out=[]; da=hashlib.sha256(); db=hashlib.sha256()
     for i,(x,y) in enumerate(zip(raw_rows(a,nv,rows),raw_rows(b,nv,rows),strict=True)):
+        da.update(x);db.update(y)
         if x==y:
             out.append(dict(rep=i//(tg+1),step=i%(tg+1),different_bits=0,max_abs=0.0));continue
         u=array('f');v=array('f');u.frombytes(x);v.frombytes(y)
@@ -46,6 +50,7 @@ def differences(a,b,nv,tg,reps):
         xu=array('I');yu=array('I');xu.frombytes(x);yu.frombytes(y)
         r6.require(xu.itemsize==4 and len(xu)==nv,'unsupported representation')
         out.append(dict(rep=i//(tg+1),step=i%(tg+1),different_bits=sum(a!=b for a,b in zip(xu,yu)),max_abs=max(abs(a-b) for a,b in zip(u,v))))
+    r6.require(expected_sha is None or (da.hexdigest(),db.hexdigest())==expected_sha, 'raw evidence changed during comparison')
     return out
 
 
@@ -83,14 +88,14 @@ def main():
             r6.atomic_json(session.out/(stem+'-request.json'),dict(cmd=cmd,flags=flags));print(stem,flush=True)
             inputs_ok();mem=residency.run_child(r6,cmd,env,log,a.timeout,a.min_ram_mb);inputs_ok()
             text=log.read_text(errors='replace');ev=r6.evidence(text,k);r14.check_marks(text,0,'both',a.iq_tile)
-            res=residency.validate(text,mode,pool_mb=cap,partial_mb=a.partial_mb if mode=='partial' else None)
+            res=residency.validate(text,mode,pool_mb=cap,partial_mb=a.partial_mb if mode=='partial' else None,expected_work=residency.fixed_work(s))
             _,sig,nv,rows=r14.fixed_record(json.loads(result.read_text()),k,s,a.model,'fixed_logits')
-            r14.match(sig,sig);sha=r14.check_raw(dump,sig,nv,rows);repeat_rows(dump,nv,a.tg,a.reps)
+            r14.match(sig,sig);sha=r14.check_raw(dump,sig,nv,rows);repeat_rows(dump,nv,a.tg,a.reps,sha)
             checked=dict(stem=stem,residency=res,evidence=ev,memory=mem,vocab=nv,signatures=sig,sha256=sha)
             r6.atomic_json(session.out/(stem+'-checked.json'),checked);runs.append((checked,dump))
             if i>1:
                 ref=runs[0][0];r6.require(nv==ref['vocab'] and workload(sig)==workload(ref['signatures']), 'different prompt or continuation')
-                residency.require(res['topology_sha256']==ref['residency']['topology_sha256'], 'model expert topology changed')
+                residency.require(res['topology_sha256']==ref['residency']['topology_sha256'] and res['counters']['top_k']==ref['residency']['counters']['top_k'], 'model expert topology changed')
             if mode=='mailbox':r6.require(res['placement_sha256']==runs[0][0]['residency']['placement_sha256'],'mailbox control changed placement')
         for checked,dump in runs:
             r6.require(r6.digest(dump)==checked['sha256'],'raw evidence changed after validation')
@@ -100,7 +105,7 @@ def main():
         for run,dump in runs[1:-1]:
             baseline=runs[0][1];before=r14.stat_identity([baseline,dump])
             r6.require(r6.digest(baseline)==first['sha256'] and r6.digest(dump)==run['sha256'],'raw evidence changed')
-            rows=differences(baseline,dump,run['vocab'],a.tg,a.reps)
+            rows=differences(baseline,dump,run['vocab'],a.tg,a.reps,(first['sha256'],run['sha256']))
             r6.require(r14.stat_identity([baseline,dump])==before,'raw evidence changed during comparison')
             comparisons[run['stem']]=dict(bitwise_identical=first['sha256']==run['sha256'],rows=rows,
                 first_different_step=next((r['step'] for r in rows if r['different_bits']),None),

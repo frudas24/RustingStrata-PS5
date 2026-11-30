@@ -391,11 +391,11 @@ impl Runner<'_> {
                 if let Some(c) = &p.cache {
                     if c.r15_active() {
                         c.r15_verify_tables(&*p.gpu)?;
-                        let (staged, cpu_prefill) = c.r15_prefill_counts();
+                        let (staged, cpu_prefill, prefill_pairs) = c.r15_prefill_counts();
                         let cpu_pairs = p.r15_cpu_pairs().context("R15 missing CPU worker counters")?;
                         eprintln!("r15_residency_end,{}", json!({"placement":c.r15_snapshot(&*p.gpu), "misses":p.misses, "hits":p.hits,
                             "swaps":c.swaps,"mailbox_writes":p.mailbox_writes.get(),"mailbox_reads":p.mailbox_reads.get(),
-                            "staged_prefill_experts":staged,"cpu_prefill_experts":cpu_prefill,"cpu_decode_pairs":cpu_pairs,"worker_resumes":p.resumed.get()}));
+                            "staged_prefill_experts":staged,"cpu_prefill_experts":cpu_prefill,"prefill_pairs":prefill_pairs,"decode_tokens":p.tokens,"top_k":p.r15_top_k(),"cpu_decode_pairs":cpu_pairs,"worker_resumes":p.resumed.get()}));
                     }
                     c.save_profile()?;
                 }
@@ -560,8 +560,8 @@ impl Engine {
         let r15 = std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
         anyhow::ensure!(r15 || std::env::var_os("STRATA_PS5_R15_POOL_MB").is_none(), "R15 pool cap requires an explicit residency regime");
         if r15 {
-            anyhow::ensure!(bk.as_ref().is_some_and(|b| b.len() == 1) && self.parallel <= 1 && self.mtp() == 0 && !ngram_cfg.is_enabled(),
-                "R15 requires one GPU, one slot and no speculation (CPU fallback is not a residency regime)");
+            anyhow::ensure!(bk.as_ref().is_some_and(|b| b.len() == 1) && self.parallel <= 1 && self.mtp() == 0 && !ngram_cfg.is_enabled() && self.prompt_cache.is_none(),
+                "R15 requires one GPU, one slot, no prompt cache and no speculation (CPU fallback is not a residency regime)");
         }
         let Some(bk) = bk else {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
@@ -601,7 +601,7 @@ impl Engine {
             match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                Err(e) if auto_chunk && self.chunk() > 512 && vram_short(&e) => {
+                Err(e) if !r15 && auto_chunk && self.chunk() > 512 && vram_short(&e) => {
                     let half = self.chunk() / 2;
                     say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.chunk());
                     self.chunk = Some(half);

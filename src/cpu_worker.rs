@@ -180,6 +180,23 @@ impl CpuWorker {
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
     }
 
+    /// R15: the Vulkan route shader publishes REQ even when every expert hits.
+    /// Reject stale rows instead of silently clamping an invalid token count.
+    pub fn r15_routing(&self, il: usize, nt: usize) -> anyhow::Result<Vec<(i32, f32, i32)>> {
+        anyhow::ensure!(self.layers.contains(&il) && (1..=TMAX).contains(&nt) && self.seq != 0,
+            "R15 invalid mailbox read request");
+        let b = il * self.layout.stride;
+        let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        fence(Ordering::SeqCst);
+        anyhow::ensure!(rd(REQ) == self.seq && rd(NTOK) as usize == nt,
+            "R15 stale mailbox route at layer {il} (expected seq {}, tokens {nt})", self.seq);
+        let rows = self.routing(il);
+        if rows.iter().any(|r| r.2 < 0) {
+            anyhow::ensure!(rd(DONE) == self.seq, "R15 missing worker completion at layer {il}");
+        }
+        Ok(rows)
+    }
+
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
         self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)

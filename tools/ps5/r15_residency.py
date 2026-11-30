@@ -95,7 +95,15 @@ def validate_plan(plan, placement, mode, pool_mb, partial_mb):
     return dict(pool_cap_bytes=cap, budget_bytes=budget, full_bytes=total, pools=specs)
 
 
-def validate(text, mode, *, pool_mb=2048, partial_mb=None, require_decode=True):
+def fixed_work(s):
+    # Short prompts execute through decode, not batched prefill (R6 short=32).
+    return (sum(n for n in s['pp'] if n >= 32)*s['reps'],
+            (sum(n for n in s['pp'] if n < 32)+len(s['pp'])*s['tg'])*s['reps'])
+
+
+def validate(text, mode, *, pool_mb=2048, partial_mb=None, require_decode=True, expected_work=None):
+    if 'Vulkan buffer retirement failed;' in text:
+        raise ValueError('resource retirement failed; discard process')
     def read(prefix):
         rows = [x[len(prefix):] for x in text.splitlines() if x.startswith(prefix)]
         require(len(rows) == 1, 'missing/duplicate ' + prefix)
@@ -104,8 +112,21 @@ def validate(text, mode, *, pool_mb=2048, partial_mb=None, require_decode=True):
     plan = validate_plan(read('r15_alloc_plan,'), p, mode, pool_mb, partial_mb)
     end = read('r15_residency_end,')
     require(snapshot(end['placement'], mode) == p, 'placement changed during execution')
-    keys = ('hits','misses','swaps','mailbox_writes','mailbox_reads','staged_prefill_experts','cpu_prefill_experts','cpu_decode_pairs','worker_resumes')
+    keys = ('hits','misses','swaps','mailbox_writes','mailbox_reads','staged_prefill_experts','cpu_prefill_experts','cpu_decode_pairs','worker_resumes','prefill_pairs','decode_tokens','top_k')
     require(all(integer(end.get(k)) for k in keys), 'invalid counters')
+    layers = sum(l is not None for l in p['layers'])
+    width = next(len(l['slots']) for l in p['layers'] if l is not None)
+    require(0 < end['top_k'] <= width, 'invalid top-k')
+    per_token = layers * end['top_k']
+    require(end['hits'] + end['misses'] == end['decode_tokens'] * per_token, 'decode expert pair coverage mismatch')
+    require(end['prefill_pairs'] % per_token == 0 and end['staged_prefill_experts'] <= end['prefill_pairs'], 'prefill expert pair coverage mismatch')
+    if expected_work is not None:
+        pp, tg = expected_work
+        require(end['prefill_pairs'] == pp * per_token and end['decode_tokens'] == tg, 'fixed workload routing coverage mismatch')
+    if mode != 'full' and expected_work is not None:
+        # Host reads count completed forwards, unlike graph recording writes.
+        # Causal runs use batched prefill and one token per decode forward.
+        require(end['mailbox_reads'] == end['decode_tokens'] * layers, 'mailbox read coverage mismatch')
     require(end['swaps'] == 0 and end['cpu_prefill_experts'] == 0, 'placement drift or CPU prefill')
     if mode != 'partial':
         require(end['misses'] == 0 and end['staged_prefill_experts'] == 0 and end['cpu_decode_pairs'] == 0 and end['worker_resumes'] == 0, 'resident run had misses, CPU work or worker stalls')
@@ -119,13 +140,12 @@ def validate(text, mode, *, pool_mb=2048, partial_mb=None, require_decode=True):
         require(end['misses'] > 0 and end['staged_prefill_experts'] > 0, 'partial route not exercised')
     if require_decode:
         require(end['hits'] + end['misses'] > 0, 'no routing work')
-    require('Vulkan buffer retirement failed;' not in text, 'resource retirement failed')
     return dict(mode=mode, placement_sha256=placement_hash(p), topology_sha256=topology_hash(p), plan=plan, resident=p['resident'], total=p['total'],
                 counters={k:end[k] for k in keys})
 
 
 def same(a,b):
-    require(a['placement_sha256']==b['placement_sha256'] and a['mode']==b['mode'] and a['plan']['pool_cap_bytes']==b['plan']['pool_cap_bytes'], 'arms used different placements, cap or regimes')
+    require(a['placement_sha256']==b['placement_sha256'] and a['mode']==b['mode'] and a['plan']['pool_cap_bytes']==b['plan']['pool_cap_bytes'] and a['counters']['top_k']==b['counters']['top_k'], 'arms used different placements, cap or regimes')
 
 
 def run_child(r6, cmd, env, log, timeout, min_ram):
