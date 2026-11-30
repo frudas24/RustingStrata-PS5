@@ -252,6 +252,25 @@ impl<'a> Weights<'a> {
         self.baked.clear();
     }
 
+    /// Upstream #142: estimate distinct dense F32 copies before clearing current overlays.
+    /// Include scratch allowance for conversion/serialization and stacked adapters.
+    pub fn check_lora_budget(&self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
+        let mut sizes = std::collections::BTreeMap::new();
+        for (name, entry) in loras.iter().flat_map(|l| &l.entries) {
+            if name.ends_with("ffn_down_exps.weight") || entry.n_expert != 1 { continue; }
+            let Ok(t) = self.get(name) else { continue };
+            if t.cols != entry.in_dim || t.rows != entry.out_dim { continue; }
+            let bytes = (t.cols as u64).checked_mul(t.rows as u64).and_then(|v| v.checked_mul(4)).context("lora: F32 size overflow")?;
+            sizes.insert(name, bytes);
+        }
+        let need = lora_peak_bytes(sizes.values().copied())?;
+        if let Some(avail) = crate::memory::allocation_headroom() {
+            anyhow::ensure!(need <= avail, "lora: dense overlays and scratch require {} MiB, only {} MiB allocation headroom; use fewer targets", need >> 20, avail >> 20);
+        }
+        if need != 0 { crate::say!("lora: {} dense targets, conservative F32 peak {} MiB", sizes.len(), need >> 20); }
+        Ok(())
+    }
+
     pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) {
         for lora in loras {
             for (name, entry) in &lora.entries {
@@ -267,15 +286,10 @@ impl<'a> Weights<'a> {
                 }
                 let mut w = base.to_f32();
                 let (a, b) = (&entry.a[0], &entry.b[0]);
-                let (rank, in_dim, out_dim) = (entry.rank, entry.in_dim, entry.out_dim);
+                let (rank, in_dim) = (entry.rank, entry.in_dim);
                 let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
-                for o in 0..out_dim {
-                    for i in 0..in_dim {
-                        let mut d = 0f32;
-                        for r in 0..rank { d += b[o * rank + r] * a[r * in_dim + i]; }
-                        w[o * in_dim + i] += mult * d;
-                    }
-                }
+                // Parallelize independent rows, retaining the fork's original accumulation order.
+                lora_add_rows(&mut w, a, b, rank, in_dim, mult);
                 self.built.remove(name);
                 self.baked.remove(name);
                 let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -301,6 +315,41 @@ impl<'a> Weights<'a> {
         }
         Ok(nextn)
     }
+}
+
+fn lora_peak_bytes(sizes: impl Iterator<Item=u64>) -> anyhow::Result<u64> {
+    let (mut total, mut largest) = (0u64, 0u64);
+    for n in sizes { total = total.checked_add(n).context("lora: total size overflow")?; largest = largest.max(n); }
+    total.checked_add(largest.checked_mul(2).context("lora: scratch size overflow")?).context("lora: peak size overflow")
+}
+
+fn lora_add_rows(w: &mut [f32], a: &[f32], b: &[f32], rank: usize, in_dim: usize, mult: f32) {
+    w.par_chunks_exact_mut(in_dim).enumerate().for_each(|(o, row)| {
+        for (i, value) in row.iter_mut().enumerate() {
+            let mut d = 0f32;
+            for r in 0..rank { d += b[o * rank + r] * a[r * in_dim + i]; }
+            *value += mult * d;
+        }
+    });
+}
+
+#[test]
+fn lora_budget_and_parallel_bits() {
+    assert_eq!(lora_peak_bytes([10, 20, 30].into_iter()).unwrap(), 120);
+    assert_eq!(lora_peak_bytes(std::iter::empty()).unwrap(), 0);
+    assert!(lora_peak_bytes([u64::MAX].into_iter()).is_err());
+    let (rank, cols, rows) = (7, 13, 19);
+    let a: Vec<_> = (0..rank*cols).map(|i| (i as f32 - 32.0)*0.017).collect();
+    let b: Vec<_> = (0..rank*rows).map(|i| (i as f32 - 61.0)*0.009).collect();
+    let mut actual = vec![0.013f32; rows*cols];
+    let mut expected = actual.clone();
+    for o in 0..rows { for i in 0..cols {
+        let mut d = 0f32;
+        for r in 0..rank { d += b[o*rank+r]*a[r*cols+i]; }
+        expected[o*cols+i] += 0.3*d;
+    }}
+    lora_add_rows(&mut actual, &a, &b, rank, cols, 0.3);
+    assert_eq!(actual.iter().map(|v|v.to_bits()).collect::<Vec<_>>(), expected.iter().map(|v|v.to_bits()).collect::<Vec<_>>());
 }
 
 #[cfg(target_os = "linux")]

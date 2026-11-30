@@ -316,6 +316,7 @@ impl<'a> Model<'a> {
             anyhow::ensure!(e.in_dim == base.cols && e.out_dim * ne == base.rows && (e.n_expert == 1 || e.n_expert == ne),
                 "lora: target {name} is {}x{} with {ne} experts, adapter is {}x{} with {}", base.rows / ne, base.cols, e.out_dim, e.in_dim, e.n_expert);
         }
+        self.w.check_lora_budget(&loras)?;
         self.w.clear_baked();
         self.loras = loras;
         self.w.bake_lora(&self.loras);
