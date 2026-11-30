@@ -426,6 +426,13 @@ fn serve_without_a_model() {
     assert!(req("GET", "/", "").0.contains("200"), "the page loads without a key");
     let (s, b) = req("GET", "/v1/models?x=1", "acme-0123456789abcdef");
     assert!(s.contains("200") && b.contains(r#""data":[]"#), "{s} {b}");
+    assert!(req("GET", "/props", "wrong").0.contains("401"));
+    let (s, b) = req("GET", "/props?x=1", "acme-0123456789abcdef");
+    assert!(s.contains("200"), "{s} {b}");
+    let props: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(props["role"], "model");
+    assert!(props["default_generation_settings"]["n_ctx"].is_u64());
+    assert!(props["total_slots"].as_u64().unwrap() >= 1);
     let (s, b) = req("GET", "/api/stats", "acme-0123456789abcdef");
     assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("strata_up"));
