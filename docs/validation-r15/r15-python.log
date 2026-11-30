@@ -1,0 +1,21 @@
+test_causal_mock (__main__.Residency.test_causal_mock) ... 1-full
+2-mailbox
+3-partial
+4-full
+1-full
+2-full
+3-full
+1-full
+ok
+test_failure_classification (__main__.Residency.test_failure_classification) ... ok
+test_fp32_comparator (__main__.Residency.test_fp32_comparator) ... ok
+test_missing_duplicate_and_retirement (__main__.Residency.test_missing_duplicate_and_retirement) ... ok
+test_mutations (__main__.Residency.test_mutations) ... ok
+test_placement_drift (__main__.Residency.test_placement_drift) ... ok
+test_three_regimes (__main__.Residency.test_three_regimes) ... ok
+test_workload_separates_predictions (__main__.Residency.test_workload_separates_predictions) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.061s
+
+OK
