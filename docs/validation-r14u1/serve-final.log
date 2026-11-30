@@ -1,0 +1,40 @@
+   Compiling rusting_strata v1.4.1 (/tmp/u14/RustingStrata-PS5)
+    Finished `release` profile [optimized] target(s) in 2.03s
+     Running tests/serve.rs (target/ps5/x86_64-unknown-linux-gnu/release/build/rusting_strata/e3b52b3b916d59e6/out/serve-e3b52b3b916d59e6)
+
+running 33 tests
+test assistant_last_message_is_continued ... ok
+test checks_api_key ... ok
+test detects_template_family ... ok
+test download_names_stay_in_the_models_folder ... ok
+test gpu_dead_matches_only_unrecoverable_errors ... ok
+test held_stream_writes_a_comment_after_15_seconds ... ok
+test hold_never_streams_a_call ... ok
+test hold_stops_before_a_stop_string ... ok
+test json_keeps_key_order_and_scales ... ok
+test keyless_mcp_routes_refuse_a_proxy ... ok
+test keys_file_and_access ... ok
+test lists_hub_cache_models_from_main_snapshot ... ok
+test lists_models_once_per_split ... ok
+test lists_only_complete_split_models ... ok
+test messages_api_request ... ok
+test old_chat_prompt_unchanged ... ok
+test parses_request ... ok
+test parses_stop_and_n ... ok
+test parses_thinking_budget ... ok
+test parses_tool_calls ... ok
+test per_key_holds ... ok
+test preserve_thinking_keeps_history_text ... ok
+test prompts_match_llama_cpp ... ok
+test reads_a_chunked_body ... ok
+test rejects_bad_hosts_and_huge_headers ... ok
+test serve_allows_configured_host_names ... ok
+test serve_auto_unload_loads_again_on_a_chat ... ok
+test a_running_prompt_keeps_the_stream_alive ... ok
+test serve_parallel_smoke ... ok
+test serve_rejects_a_bad_parallel_count ... ok
+test serve_without_a_model ... ok
+test stats_keep_totals_across_loads ... ok
+test serve_mcp_routes ... ok
+
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.46s

@@ -1,0 +1,77 @@
+639d4fd gigachat4: tool calls
+5e0adb7 Merge PR #138: inkling2 expert pool re-land
+86f23a1 inkling2: a pool placed from a saved profile keeps its slots for the whole run
+49bb2e2 inkling2: the default split keeps every miss on the CPU; STRATA_DS_STAGE=1 opts into the timed split
+701619b hip: an out-of-memory graph capture runs uncaptured; an empty one still fails
+faaf260 Configure cargo-binstall (#146)
+0d1db60 Release 1.4.4
+2c44f94 gigachat4: faster indexer scores in the prefill past 2048 keys
+3b687b8 hip: a failed graph capture runs uncaptured instead of ending the run
+84dea12 bonsai: Ternary Bonsai 2 (PTQ1_0 and dense prism.hadamard) runs on CUDA, Vulkan and the CPU (#110)
+d93e7c7 release: the crate's verify build runs without the registry token; the upload step only uploads
+64a037b release: a v* tag also publishes the crate to crates.io after both binaries are up
+6b1c7ce docs: a memory limit outside the container's cgroup namespace (Docker inside LXC) is not seen; give the container --memory or set STRATA_PRELOAD=0 and STRATA_DIRECT_ROWS=1 (#132)
+9909153 cuda: NVRTC is also looked for in the toolkit folders on Linux; bench: Inkling 2 experts in slabs count as resident (#41)
+971745f README: an Intel Arc B580 runs on Vulkan (a user report with Inkling 2 Mini, #110); the old line said Intel Arc lacks shaderFloat64, and a driver that lacks a needed feature is refused at star
+17ba98d chat: a Qwen3 reply that opens its own think block is split into reasoning, and enable_thinking false closes the block in the prompt
+fdb294d lora: a dense adapter is applied on all threads and refused when its F32 copies do not fit in RAM (#142)
+482774e Merge PR #135: on /v1/messages the reasoning comes as a thinking block before the text block (whole replies and streams; a streamed thinking block ends with an empty signature_delta), thinking
+711d435 Merge PR #137: Inkling 2 decode attention on a quantized KV cache reads each value by its cache row (ldkv1_at, no division by head_dim a value; same bytes as before, on by default) and a q4 ca
+b8eef64 Merge PR #134: GTX 16 series and other Turing cards without tensor cores (TU116/TU117, picked by product name) compile the CUDA-core FMA branch of mma16816 (MMA_FMA) for the f16 prefill GEMM a
+b2828b7 Release 1.4.3
+c062754 gigachat4: the attention, the indexer and the DeltaNet layers of a prompt run on the card, and the MTP block of the file drafts one token a step with --mtp 1 (greedy, GPU, no grammar; off by d
+9858b8f cuda: build the device source in one place, and test the GTX 16 chain
+e2d6e67 gigachat4: GigaChat 4 (37B-A4B) runs with its own forward on chat, generate, serve, score, bench and check
+01de2b9 serve: a chat message with the OpenAI role "developer" is read as a system message (it was refused with unknown role "developer") (#136)
+244a847 serve: --slot-save-path DIR and POST /slots/{id}?action=save|restore|erase, as in llama-server: a slot's cached prompt goes to a file in DIR and back (the Warm Start format, with a fingerprint
+a342528 inkling2: the pool's holes in a BTreeSet, and keep the scratch size checked
+834a945 inkling2: take the lowest ts hole, and check the scratch test for overflow
+fab371c inkling2: the pool's free list stays sorted and ignores a second unpin
+46b6fb4 inkling2: reclaim every tail hole, and leave the mark ring as it was
+5e57a12 inkling2: a pool swap reuses its tensor position, and a stale mark syncs
+3d5b9e6 inkling2: a dropped pool unpins its slots and leaves the layers to the cache
+34d2317 inkling2: the pool keeps the room the K/V growth to the context needs
+dcf4b07 inkling2: --vram-margin caps the weight budget and reaches the pool
+a174777 inkling2: unpin the expert pool's slots before the pool's VRAM is freed
+efca00b inkling2: the expert pool leaves 512 MB of free VRAM, not 64 MB
+58e21ec Revert "Revert "Merge pull request #129 from hun/inkling-port""
+40823a3 cuda: Inkling 2 decode attention finds a quantized KV value without a division
+dab867e serve: review fixes for the thinking blocks
+6315cc6 serve: reasoning_content for non-streamed replies that end in tool calls
+734d115 serve: Messages API reasoning as thinking blocks, and thinking disabled
+5e7755a cuda: review fixes for the GTX 16 path
+06b5ba0 Release 1.4.2
+5727ea6 serve: GET /props answers like llama-server (n_ctx, n_ctx_train, model_alias, total_slots), for clients with a llama.cpp provider (#131); a prompt longer than the context fails with "prompt is
+b3cddb9 docs: GTX 1660 SUPER rows (CUDA, Vulkan) and the GTX 16 sm_75 path
+f71f857 cuda: test the GTX 16 path selection and the MMA_FMA sm_75 build
+8ec65f7 cuda: CUDA-core FMA mma on GTX 16 (Turing without tensor cores)
+8887908 Revert "Merge pull request #129 from hun/inkling-port"
+cebe855 Revert "inkling2: the expert pool leaves 512 MB of free VRAM, not 64 MB"
+aa462d2 inkling2: the expert pool leaves 512 MB of free VRAM, not 64 MB
+9f522f4 BENCHMARKS.md: Kolibri 1.1 in the summary table
+51f4490 Merge pull request #129 from hun/inkling-port
+b54a601 inkling2: keep the decode scratch y 16-byte aligned on CUDA
+bb4726f cpu experts: the integer trellis kernel is the default; STRATA_TQ_F32=1 keeps the f32 one
+6245a2b cpu experts: opt-in integer trellis kernel (STRATA_TQ_INT) and per-reply expert hit rate
+f355499 hip: fall back to the VRAM size when no card has the device's PCI address
+41e6270 docs: HIP runs Inkling 2 on the faster kernels by default
+50dabe9 tests: skip HIP when hiprtc is missing, not only the runtime
+49211c8 hip: count the desktop's VRAM on the card in use, found by PCI address
+4352f08 vision: Flash-Next image test on the unsloth UD-IQ2_XS file
+0cecb24 ROADMAP.md: rewritten around the owner's plan. Serving: vLLM-style batching for MoE models on a lot of RAM and little VRAM, automatic shared prefix caching, tensor parallelism and multi-node s
+2ff9c26 vision: image input on the GPU for models with PLE or QSA layers (Qwen3.8 Flash-Next)
+2305802 hip: Inkling 2 uses the kp16 prompt attention, tiled controllers and ink_attn_128
+1f99dd6 docs: pinned Inkling 2 experts, measured
+89d9722 hip: page-lock Inkling 2's pooled experts with STRATA_INK_PIN=1
+d4714bf docs: the Inkling 2 staging copy overlap, measured
+8fe2fac hip: stage a prompt chunk's experts on a copy stream beside the kernels
+102096b docs: Inkling 2 prompt chunk size, measured
+1f5ad41 inkling2: prefill in chunks of 2048 rows, so the pool's copies amortize
+3ab9110 docs: the Inkling 2 expert pool, measured
+ea84720 inkling2: keep each layer's most used experts in a VRAM pool during decode
+d3d56e9 docs: Inkling 2 decode on HIP, measured
+abafdc3 inkling2: let the most used experts take VRAM cache slots during decode
+a632960 inkling2: split hybrid experts by measured cost, not by balancing times
+3289aa2 hip: Inkling hybrid decode runs the core passes as one graph
+8e58b7d hip: count the desktop's VRAM when sizing the weights
+d01ae4f hip: Inkling 2 on the ROCm backend, and the GEMV/GEMM scale arguments
