@@ -107,7 +107,13 @@ def validate(text, mode, *, pool_mb=2048, partial_mb=None, require_decode=True, 
     def read(prefix):
         rows = [x[len(prefix):] for x in text.splitlines() if x.startswith(prefix)]
         require(len(rows) == 1, 'missing/duplicate ' + prefix)
-        return json.loads(rows[0])
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                require(key not in result, 'duplicate JSON key: ' + key)
+                result[key] = value
+            return result
+        return json.loads(rows[0], object_pairs_hook=unique)
     p = snapshot(read('r15_residency_start,'), mode)
     plan = validate_plan(read('r15_alloc_plan,'), p, mode, pool_mb, partial_mb)
     end = read('r15_residency_end,')

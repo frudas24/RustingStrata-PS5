@@ -190,7 +190,14 @@ impl CpuWorker {
         fence(Ordering::SeqCst);
         anyhow::ensure!(rd(REQ) == self.seq && rd(NTOK) as usize == nt,
             "R15 stale mailbox route at layer {il} (expected seq {}, tokens {nt})", self.seq);
-        let rows = self.routing(il);
+        // Use the validated count, never re-read and clamp NTOK via routing().
+        let k = self.layout.k * nt;
+        let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
+        unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
+        fence(Ordering::SeqCst);
+        anyhow::ensure!(rd(REQ) == self.seq && rd(NTOK) as usize == nt,
+            "R15 mailbox header changed during routing read at layer {il}");
+        let rows: Vec<_> = (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect();
         if rows.iter().any(|r| r.2 < 0) {
             anyhow::ensure!(rd(DONE) == self.seq, "R15 missing worker completion at layer {il}");
         }

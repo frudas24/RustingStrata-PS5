@@ -1,0 +1,50 @@
+test_contract_and_prescribed_tokens (r14_tests.Gates.test_contract_and_prescribed_tokens) ... ok
+test_cross_reference_identity (r14_tests.Gates.test_cross_reference_identity) ... ok
+test_eos_only_natural (r14_tests.Gates.test_eos_only_natural) ... ok
+test_fixed_rejects_invalid (r14_tests.Gates.test_fixed_rejects_invalid) ... ok
+test_fixed_valid (r14_tests.Gates.test_fixed_valid) ... ok
+test_greedy_guard_source_order (r14_tests.Gates.test_greedy_guard_source_order) ... ok
+test_kv_resize_publication_order (r14_tests.Gates.test_kv_resize_publication_order) ... ok
+test_lds_and_cargo_gate (r14_tests.Gates.test_lds_and_cargo_gate) ... ok
+test_marks (r14_tests.Gates.test_marks) ... ok
+test_mock_campaign (r14_tests.Gates.test_mock_campaign) ... R14 marker mutations rejected: 936
+prose-1-tile0-iq64
+prose-2-tile64-iq64
+prose-3-tile64-iq64
+prose-4-tile0-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+holdout-3-tile64-iq64
+holdout-4-tile0-iq64
+prose-1-tile0-iq64
+prose-2-tile64-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+prose-1-tile0-iq64
+prose-2-tile64-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+prose-1-tile0-iq64
+prose-2-tile64-iq64
+holdout-1-tile0-iq64
+holdout-2-tile64-iq64
+REJECT: cross-mode reference changed during campaign
+prose-1-tile0-iq64
+REJECT: forced-step argmax divergence at pp=65024
+ok
+test_model_identity_detects_restored_bytes (r14_tests.Gates.test_model_identity_detects_restored_bytes) ... ok
+test_natural_prompt_identity (r14_tests.Gates.test_natural_prompt_identity) ... ok
+test_paired_speed_gate (r14_tests.Gates.test_paired_speed_gate) ... ok
+test_predictions_must_match (r14_tests.Gates.test_predictions_must_match) ... ok
+test_profile_boundaries (r14_tests.Gates.test_profile_boundaries) ... ok
+test_raw_gate (r14_tests.Gates.test_raw_gate) ... ok
+test_raw_hash_and_mutation_during_read (r14_tests.Gates.test_raw_hash_and_mutation_during_read) ... ok
+test_raw_rejects_wrong_top5_and_ties (r14_tests.Gates.test_raw_rejects_wrong_top5_and_ties) ... ok
+test_retirement_error_rejects_success_markers (r14_tests.Gates.test_retirement_error_rejects_success_markers) ... ok
+test_retirement_source_order (r14_tests.Gates.test_retirement_source_order) ... ok
+test_shader_reuse_and_contract (r14_tests.Geometry.test_shader_reuse_and_contract) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.581s
+
+OK

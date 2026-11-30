@@ -113,6 +113,31 @@ class Residency(unittest.TestCase):
             with self.assertRaisesRegex(c.r6.Reject,'raw evidence changed'):c.repeat_rows(b,3,1,2,sha)
             with self.assertRaisesRegex(c.r6.Reject,'raw evidence changed'):c.differences(a,b,3,1,2,(sha,sha))
 
+    def test_duplicate_residency_json_keys(self):
+        p,e=evidence();good=log(p,e)
+        for a,b in [('"resident": 4','"resident": 3, "resident": 4'),
+                    ('"pool": 0','"pool": 1, "pool": 0'),
+                    ('"hits": 16','"hits": 1, "hits": 16')]:
+            bad=good.replace(a,b,1)
+            self.assertNotEqual(bad,good)
+            with self.assertRaisesRegex(ValueError,'duplicate JSON key'):r.validate(bad,'full')
+
+    def test_strict_raw_repetition_and_final_evidence(self):
+        import math
+        lse=math.log(sum(math.exp(x) for x in range(5)))
+        sample=dict(top5=[[i,4-i-lse] for i in range(5)],predictions=[0])
+        sig={32:[sample,sample]};x=struct.pack('<5f',4,3,2,1,0.);y=struct.pack('<5f',4,3,2,1,-0.)
+        with tempfile.TemporaryDirectory() as d:
+            a,b=Path(d)/'a',Path(d)/'b';a.write_bytes(x*2+y*2);b.write_bytes(a.read_bytes())
+            # Legacy whole-arm equality can accept identical but unstable repetitions.
+            self.assertEqual(c.r14.check_raw(a,sig,5,4),c.r14.check_raw(b,sig,5,4))
+            with self.assertRaisesRegex(c.r6.Reject,'within-arm FP32 repeat divergence'):
+                c.r14.check_raw(a,sig,5,4,repeat_identical=True)
+            a.write_bytes(x*4);raw,proof=c.r14.evidence_bytes(a)
+            self.assertEqual(c.r14.check_raw(a,sig,5,4,repeat_identical=True),proof[2]);self.assertEqual(raw,x*4)
+            c.r14.verify_evidence([proof]);a.write_bytes(y*4)
+            with self.assertRaisesRegex(c.r6.Reject,'evidence changed after validation'):c.r14.verify_evidence([proof])
+
     def test_placement_drift(self):
         p,e=evidence();e['placement']['layers'][0]['slots'].reverse()
         with self.assertRaisesRegex(ValueError,'placement changed'):r.validate(log(p,e),'full')
@@ -167,8 +192,22 @@ class Residency(unittest.TestCase):
             with patch.object(sys,'argv',argv),patch.object(r6,'identity',return_value={'test':True}),patch.object(r6,'evidence',return_value={}),patch.object(r6,'run_child',side_effect=run):
                 self.assertEqual(c.main(),0)
             result=json.loads((out/'summary.json').read_text());self.assertTrue(result['validated']);self.assertFalse(result['scored'])
+            self.assertEqual(result['artifact_sha256']['1-full.bin'],c.r6.digest(out/'1-full.bin'))
             self.assertTrue(result['comparisons']['2-mailbox']['bitwise_identical']);self.assertEqual(result['comparisons']['3-partial']['first_different_step'],1)
             self.assertEqual(result['comparisons']['3-partial']['argmax_changes'][0]['steps'],[1])
+            # Mutate an already validated JSON on the final identity call. The
+            # campaign must not certify evidence different from the inspected bytes.
+            mutated=root/'mutated';args=argv.copy();args[args.index('--out')+1]=str(mutated)
+            calls=0
+            def mutate_identity(*_):
+                nonlocal calls
+                calls+=1
+                if calls==2:
+                    path=mutated/'1-full.json';path.write_bytes(path.read_bytes()+b' ')
+                return {'test':True}
+            with patch.object(sys,'argv',args),patch.object(r6,'identity',side_effect=mutate_identity),patch.object(r6,'evidence',return_value={}),patch.object(r6,'run_child',side_effect=run):
+                self.assertEqual(c.main(),1)
+            self.assertIn('evidence changed after validation',json.loads((mutated/'summary.json').read_text())['error'])
             for mode in ('--allocation-only','--full-only'):
                 dest=root/mode[2:];newargv=argv[:-2].copy();newargv[newargv.index('--out')+1]=str(dest)
                 newargv.extend([mode,'--pool-mb','512'])
@@ -202,9 +241,25 @@ class Residency(unittest.TestCase):
                 with patch.object(sys,'argv',argv+['--mode','bench','--out',str(root/'bench')]):self.assertEqual(r14.main(),0)
                 with patch.object(sys,'argv',argv+['--mode','quality','--bench-reference',str(root/'bench'),'--out',str(root/'quality')]):self.assertEqual(r14.main(),0)
                 summary=json.loads((root/'quality'/'summary.json').read_text());self.assertTrue(summary['greedy_cross_validated'])
+                self.assertEqual(summary['artifact_sha256']['prose-1-tile0-iq64.bin'],r6.digest(root/'quality'/'prose-1-tile0-iq64.bin'))
+                def unstable_child(cmd,env,path,*args):
+                    result=child(cmd,env,path,*args)
+                    if '--fixed-logits' in cmd:
+                        dump=Path(cmd[cmd.index('--fixed-logits')+1]);raw=dump.read_bytes()
+                        dump.write_bytes(raw[:-4]+struct.pack('<f',-0.))
+                    return result
+                with patch.object(r6,'run_child',side_effect=unstable_child):
+                    with patch.object(sys,'argv',argv+['--mode','quality','--out',str(root/'unstable')]):self.assertEqual(r14.main(),1)
+                self.assertIn('within-arm FP32 repeat divergence',json.loads((root/'unstable'/'summary.json').read_text())['error'])
                 path=root/'bench'/'prose-4-tile0-iq64.log';txt=path.read_text();path.write_text(txt.replace('"pool_cap_bytes": 536870912','"pool_cap_bytes": 2147483648'))
                 with patch.object(sys,'argv',argv+['--mode','quality','--bench-reference',str(root/'bench'),'--out',str(root/'bad')]):self.assertEqual(r14.main(),1)
-                self.assertIn('pool cap',json.loads((root/'bad'/'summary.json').read_text())['error'])
+                self.assertIn('bench reference evidence hash differs',json.loads((root/'bad'/'summary.json').read_text())['error'])
+                # A consistent rehash is not a signature or proof of provenance;
+                # the semantic residency gate must still reject the wrong cap.
+                summary_path=root/'bench'/'summary.json';ref=json.loads(summary_path.read_text())
+                ref['artifact_sha256'][path.name]=r6.digest(path);summary_path.write_text(json.dumps(ref))
+                with patch.object(sys,'argv',argv+['--mode','quality','--bench-reference',str(root/'bench'),'--out',str(root/'bad-cap')]):self.assertEqual(r14.main(),1)
+                self.assertIn('pool cap',json.loads((root/'bad-cap'/'summary.json').read_text())['error'])
 
     def test_failure_classification(self):
         with tempfile.TemporaryDirectory() as d:

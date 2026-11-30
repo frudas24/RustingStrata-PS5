@@ -92,16 +92,21 @@ def match(ref, cur, fixed=True):
                 if fixed: r6.require(a['predictions'] == b['predictions'], f'forced-step argmax divergence at pp={pp}')
 
 
-def check_raw(path, sig, nv, rows):
+def check_raw(path, sig, nv, rows, *, repeat_identical=False):
     stamp = stat_identity([path])
     r6.require(path.stat().st_size == nv*rows*4, 'truncated or oversized FP32 dump')
     digest = hashlib.sha256()
     count = 0
     with path.open('rb') as f:
         for samples in sig.values():
-            for sample in samples:
+            first = []
+            for rep, sample in enumerate(samples):
                 for step, token in enumerate([sample['top5'][0][0], *sample['predictions']]):
                     raw = f.read(nv*4); digest.update(raw)
+                    if repeat_identical:
+                        row_hash = hashlib.sha256(raw).digest()
+                        if rep == 0: first.append(row_hash)
+                        else: r6.require(row_hash == first[step], 'within-arm FP32 repeat divergence')
                     data = array('f'); data.frombytes(raw)
                     if sys.byteorder != 'little': data.byteswap()
                     r6.require(len(data)==nv and all(map(math.isfinite,data)), 'invalid raw logits')
@@ -134,6 +139,19 @@ def stat_identity(paths):
         r6.require(p.is_file(),f'not a regular file: {p}')
         result.append((str(p),s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns))
     return result
+
+
+def evidence_bytes(path):
+    stamp = stat_identity([path])
+    raw = path.read_bytes()
+    r6.require(stat_identity([path]) == stamp, 'evidence changed while reading')
+    return raw, (path, stamp, hashlib.sha256(raw).hexdigest())
+
+
+def verify_evidence(entries):
+    for path, stamp, sha in entries:
+        r6.require(stat_identity([path]) == stamp and r6.digest(path) == sha
+                   and stat_identity([path]) == stamp, f'evidence changed after validation: {path}')
 
 
 def test_lines(text):
@@ -207,6 +225,7 @@ def load_bench_reference(root, ident, holdout, corpus):
                and identity['corpus']==corpus, 'cross-mode reference identity differs')
     tasks = {'prose','holdout'} | ({'corpus'} if corpus is not None else set())
     r6.require(set(summary['reports'])==tasks, 'cross-mode reference workloads differ')
+    return summary
 
 
 def cross_check_greedy(root, task, enabled, tile, iq, types, k, s, model, flags, sig, nv, residency=None):
@@ -250,13 +269,15 @@ def main():
     r6.require(a.tile or a.base_iq_tile!=a.iq_tile,'identical control/candidate')
     r6.require(a.bench_reference is None or a.mode=='quality','--bench-reference is only valid in quality mode')
     r6.require(a.mode!='kld' or (a.corpus is not None and 128<=a.ctx_len<=a.ctx and a.chunks>0),'KLD requires valid corpus/coverage')
-    session=r6.Session(a.model,a.bin,s,a.out); reports={}
+    session=r6.Session(a.model,a.bin,s,a.out); reports={}; artifacts=[]
     try:
         paths=[*r6.model_files(a.model),session.binary,session.holdout]
         if a.corpus is not None: paths.append(a.corpus)
         stamp=stat_identity(paths)
         ident=r6.identity(a.model,a.bin); r6.require(stat_identity(paths)==stamp,'model/binary/corpus changed during initial identity'); holdout=r6.file_id(session.holdout); corpus=r6.file_id(a.corpus) if a.corpus else None
-        r6.atomic_json(session.out/'identity.json',dict(environment=ident,holdout=holdout,corpus=corpus))
+        identity_path=session.out/'identity.json'
+        r6.atomic_json(identity_path,dict(environment=ident,holdout=holdout,corpus=corpus))
+        if a.require_full_residency: artifacts.append(evidence_bytes(identity_path)[1])
         ref_paths = []
         if a.bench_reference is not None:
             ref_paths = [a.bench_reference/'identity.json', a.bench_reference/'summary.json']
@@ -264,9 +285,18 @@ def main():
                 for arm in (1,2,3,4):
                     tile,iq = (0,a.base_iq_tile) if arm in (1,4) else (a.tile,a.iq_tile)
                     stem = f'{task}-{arm}-tile{tile}-iq{iq}'
-                    ref_paths.extend(a.bench_reference/(stem+suffix) for suffix in ('-request.json','.log','.json'))
+                    suffixes=('-request.json','.log','.json','-checked.json') if a.require_full_residency else ('-request.json','.log','.json')
+                    ref_paths.extend(a.bench_reference/(stem+suffix) for suffix in suffixes)
             ref_stamp = stat_identity(ref_paths)
-            load_bench_reference(a.bench_reference,ident,holdout,corpus)
+            reference=load_bench_reference(a.bench_reference,ident,holdout,corpus)
+            if a.require_full_residency:
+                manifest=reference.get('artifact_sha256')
+                expected={path.name for path in ref_paths if path.name!='summary.json'}
+                r6.require(isinstance(manifest,dict) and set(manifest)==expected,'strict bench reference missing artifact manifest; rerun benchmark')
+                for path in ref_paths:
+                    if path.name in expected:
+                        r6.require(r6.digest(path)==manifest[path.name],f'bench reference evidence hash differs: {path.name}')
+                r6.require(stat_identity(ref_paths)==ref_stamp,'cross-mode reference changed during manifest verification')
         residency_ref = None
         for task in (('corpus',) if a.mode=='kld' else ('prose','holdout')+ (('corpus',) if a.corpus else ())):
             runs=[]
@@ -285,31 +315,44 @@ def main():
                     if task=='corpus':cmd+=['--prompt-file',str(a.corpus.resolve())]
                     if a.mode!='natural':cmd+=['--fixed-decode']
                     if a.mode=='quality':cmd+=['--fixed-logits',str(dump)]
-                r6.atomic_json(session.out/(stem+'-request.json'),dict(cmd=cmd,knobs=k,mode=a.mode,flags=flags))
+                request_path=session.out/(stem+'-request.json')
+                r6.atomic_json(request_path,dict(cmd=cmd,knobs=k,mode=a.mode,flags=flags))
+                if a.require_full_residency: artifacts.append(evidence_bytes(request_path)[1])
                 print(stem,flush=True)
                 def inputs_ok():
                     r6.require(stat_identity(paths)==stamp,'model/binary/corpus changed during campaign')
                     r6.require(r6.file_id(session.holdout)==holdout and (a.corpus is None or r6.file_id(a.corpus)==corpus),'corpus changed')
                 inputs_ok(); mem=(r15.run_child(r6,cmd,env,log,a.timeout,a.min_ram_mb) if a.require_full_residency else r6.run_child(cmd,env,log,a.timeout,a.min_ram_mb));inputs_ok()
-                text=log.read_text(errors='replace'); evidence=r6.evidence(text,k);check_marks(text,tile,a.types,iq)
+                if a.require_full_residency:
+                    raw, proof=evidence_bytes(log); artifacts.append(proof); text=raw.decode(errors='replace')
+                else: text=log.read_text(errors='replace')
+                evidence=r6.evidence(text,k);check_marks(text,tile,a.types,iq)
                 run=dict(memory=mem,evidence=evidence)
                 if a.require_full_residency:
                     run['residency']=r15.validate(text,'full',pool_mb=a.r15_pool_mb,require_decode=a.mode in ('bench','quality','profile'),expected_work=r15.fixed_work(s) if a.mode in ('bench','quality','profile') else None)
                     if residency_ref is None: residency_ref=run['residency']
                     else: r15.same(residency_ref,run['residency'])
                 if a.mode=='kld':
+                    dump_stamp=stat_identity([dump]) if a.require_full_residency else None
                     quality.check_dump(dump,text,a.ctx_len,a.chunks);run['sha256']=r6.digest(dump)
+                    if a.require_full_residency: artifacts.append((dump,dump_stamp,run['sha256']))
                 else:
-                    rec=json.loads(result.read_text())
+                    if a.require_full_residency:
+                        raw, proof=evidence_bytes(result); artifacts.append(proof); rec=json.loads(raw)
+                    else: rec=json.loads(result.read_text())
                     rates,sig,nv,rows=fixed_record(rec,k,s,a.model,{'natural':'natural','quality':'fixed_logits'}.get(a.mode,'fixed'))
                     run.update(rates=rates,signatures=sig,vocab=nv)
                     if a.mode=='quality':
-                        run['sha256']=check_raw(dump,sig,nv,rows)
+                        dump_stamp=stat_identity([dump]) if a.require_full_residency else None
+                        run['sha256']=check_raw(dump,sig,nv,rows,repeat_identical=a.require_full_residency)
+                        if a.require_full_residency: artifacts.append((dump,dump_stamp,run['sha256']))
                         if a.bench_reference is not None:
                             run['greedy_reference']=cross_check_greedy(a.bench_reference,task,enabled,tile,iq,a.types,k,s,a.model,flags,sig,nv,run.get('residency'))
                     match(sig,sig,a.mode!='natural')
                     if a.mode=='profile':run['diagnostics']=profile_report(text)
-                r6.atomic_json(session.out/(stem+'-checked.json'),run);runs.append(run)
+                checked_path=session.out/(stem+'-checked.json')
+                r6.atomic_json(checked_path,run);runs.append(run)
+                if a.require_full_residency: artifacts.append(evidence_bytes(checked_path)[1])
             if a.mode=='bench':reports[task]=compare(runs)
             else:
                 if a.mode!='kld':
@@ -319,8 +362,11 @@ def main():
                 reports[task]=dict(accepted=False,validated=True,mode=a.mode,runs=runs)
         r6.require(r6.identity(a.model,a.bin)==ident and stat_identity(paths)==stamp,'model, binary or hardware identity changed')
         if ref_paths: r6.require(stat_identity(ref_paths)==ref_stamp,'cross-mode reference changed during campaign')
+        if a.require_full_residency: verify_evidence(artifacts)
         accepted=a.mode=='bench' and all(x['accepted'] for x in reports.values())
-        r6.atomic_json(session.out/'summary.json',dict(mode=a.mode,accepted=accepted,validated=True,reports=reports,production_promotion=False,greedy_cross_validated=a.mode=='quality' and a.bench_reference is not None))
+        summary=dict(mode=a.mode,accepted=accepted,validated=True,reports=reports,production_promotion=False,greedy_cross_validated=a.mode=='quality' and a.bench_reference is not None)
+        if a.require_full_residency: summary['artifact_sha256']={path.name:sha for path,_,sha in artifacts}
+        r6.atomic_json(session.out/'summary.json',summary)
         return 0 if accepted or a.mode!='bench' else 1
     except (r6.Reject,ValueError,KeyError,TypeError,OSError,IndexError,OverflowError,subprocess.SubprocessError) as exc:
         r6.atomic_json(session.out/'summary.json',dict(mode=a.mode,accepted=False,validated=False,error=str(exc),status=r15.status(exc),reports=reports));print(f'REJECT: {exc}',file=sys.stderr);return 1

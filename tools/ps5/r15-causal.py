@@ -70,12 +70,14 @@ def main():
     p.add_argument('--timeout',type=int,default=7200);p.add_argument('--min-ram-mb',type=int,default=1024)
     a=p.parse_args();r6.require(a.pp >= 32, 'R15 requires batched prefill (pp >= fixed short threshold 32)');r6.require((a.full_only and a.partial_mb is None) or (a.allocation_only and a.pool_mb!=2048 and a.partial_mb is None) or (not a.full_only and not a.allocation_only and a.partial_mb is not None and a.partial_mb>0),'select partial budget or a nondefault allocation-only cap')
     s=r6.settings_ok(dict(ctx=a.ctx,pp=[a.pp],tg=a.tg,reps=a.reps,timeout=a.timeout,min_ram_mb=a.min_ram_mb,kv='q8'))
-    k=r6.knobs_ok({**r6.BASE,'threads':a.threads,'chunk':a.chunk});session=r6.Session(a.model,a.bin,s,a.out);runs=[]
+    k=r6.knobs_ok({**r6.BASE,'threads':a.threads,'chunk':a.chunk});session=r6.Session(a.model,a.bin,s,a.out);runs=[];artifacts=[]
     try:
         paths=[*r6.model_files(a.model),session.binary,a.corpus];stamp=r14.stat_identity(paths)
         ident=r6.identity(a.model,a.bin);corpus=r6.file_id(a.corpus)
         r6.require(r14.stat_identity(paths)==stamp,'inputs changed during initial identity')
-        r6.atomic_json(session.out/'identity.json',dict(environment=ident,corpus=corpus,settings=s,knobs=k,iq_tile=a.iq_tile,pool_mb=a.pool_mb,partial_mb=a.partial_mb))
+        identity_path=session.out/'identity.json'
+        r6.atomic_json(identity_path,dict(environment=ident,corpus=corpus,settings=s,knobs=k,iq_tile=a.iq_tile,pool_mb=a.pool_mb,partial_mb=a.partial_mb))
+        artifacts.append(r14.evidence_bytes(identity_path)[1])
         def inputs_ok():
             r6.require(r14.stat_identity(paths)==stamp and r6.file_id(a.corpus)==corpus,'inputs changed')
         arms=(('full',a.pool_mb),) if a.full_only else (('full',2048),('full',a.pool_mb),('full',2048)) if a.allocation_only else tuple((mode,a.pool_mb) for mode in ('full','mailbox','partial','full'))
@@ -85,14 +87,19 @@ def main():
             if mode=='partial':flags['STRATA_EXPERT_MB']=str(a.partial_mb)
             env=r6.child_env(k);env.update(flags)
             cmd=[str(session.binary),'bench',*r6.engine_args(a.model,k,s),'--pp',str(a.pp),'--tg',str(a.tg),'--reps',str(a.reps),'--prompt-file',str(a.corpus.resolve()),'--fixed-decode','--fixed-logits',str(dump),'--json-out',str(result)]
-            r6.atomic_json(session.out/(stem+'-request.json'),dict(cmd=cmd,flags=flags));print(stem,flush=True)
+            request_path=session.out/(stem+'-request.json')
+            r6.atomic_json(request_path,dict(cmd=cmd,flags=flags));artifacts.append(r14.evidence_bytes(request_path)[1]);print(stem,flush=True)
             inputs_ok();mem=residency.run_child(r6,cmd,env,log,a.timeout,a.min_ram_mb);inputs_ok()
-            text=log.read_text(errors='replace');ev=r6.evidence(text,k);r14.check_marks(text,0,'both',a.iq_tile)
+            raw,proof=r14.evidence_bytes(log);artifacts.append(proof);text=raw.decode(errors='replace');ev=r6.evidence(text,k);r14.check_marks(text,0,'both',a.iq_tile)
             res=residency.validate(text,mode,pool_mb=cap,partial_mb=a.partial_mb if mode=='partial' else None,expected_work=residency.fixed_work(s))
-            _,sig,nv,rows=r14.fixed_record(json.loads(result.read_text()),k,s,a.model,'fixed_logits')
+            raw,proof=r14.evidence_bytes(result);artifacts.append(proof)
+            _,sig,nv,rows=r14.fixed_record(json.loads(raw),k,s,a.model,'fixed_logits')
+            dump_stamp=r14.stat_identity([dump])
             r14.match(sig,sig);sha=r14.check_raw(dump,sig,nv,rows);repeat_rows(dump,nv,a.tg,a.reps,sha)
+            artifacts.append((dump,dump_stamp,sha))
             checked=dict(stem=stem,residency=res,evidence=ev,memory=mem,vocab=nv,signatures=sig,sha256=sha)
-            r6.atomic_json(session.out/(stem+'-checked.json'),checked);runs.append((checked,dump))
+            checked_path=session.out/(stem+'-checked.json')
+            r6.atomic_json(checked_path,checked);artifacts.append(r14.evidence_bytes(checked_path)[1]);runs.append((checked,dump))
             if i>1:
                 ref=runs[0][0];r6.require(nv==ref['vocab'] and workload(sig)==workload(ref['signatures']), 'different prompt or continuation')
                 residency.require(res['topology_sha256']==ref['residency']['topology_sha256'] and res['counters']['top_k']==ref['residency']['counters']['top_k'], 'model expert topology changed')
@@ -115,7 +122,8 @@ def main():
             r6.require(candidate['residency']['resident']==first['residency']['resident'] and candidate['residency']['placement_sha256']!=first['residency']['placement_sha256'],'pool geometry did not change or lost experts')
             r6.require(candidate['sha256']==first['sha256'],'pool geometry changed FP32 outputs')
         inputs_ok();r6.require(r6.identity(a.model,a.bin)==ident,'environment changed');inputs_ok()
-        r6.atomic_json(session.out/'summary.json',dict(validated=True,scored=False,allocation_only=a.allocation_only,full_only=a.full_only,cross_geometry_validated=a.allocation_only,production_promotion=False,comparisons=comparisons,runs=[x for x,_ in runs]))
+        r14.verify_evidence(artifacts)
+        r6.atomic_json(session.out/'summary.json',dict(validated=True,scored=False,allocation_only=a.allocation_only,full_only=a.full_only,cross_geometry_validated=a.allocation_only,production_promotion=False,comparisons=comparisons,runs=[x for x,_ in runs],artifact_sha256={path.name:sha for path,_,sha in artifacts}))
         return 0
     except (r6.Reject,ValueError,KeyError,TypeError,OSError,IndexError,OverflowError,subprocess.SubprocessError) as exc:
         r6.atomic_json(session.out/'summary.json',dict(validated=False,scored=False,error=str(exc),status=residency.status(exc),runs=[x for x,_ in runs]));print(f'REJECT: {exc}',file=sys.stderr);return 1
