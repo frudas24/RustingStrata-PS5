@@ -387,7 +387,18 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             say!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
-            for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
+            for p in g.parts() {
+                if let Some(c) = &p.cache {
+                    if c.r15_active() {
+                        c.r15_verify_tables(&*p.gpu)?;
+                        let (staged, cpu_prefill) = c.r15_prefill_counts();
+                        eprintln!("r15_residency_end,{}", json!({"placement":c.r15_snapshot(&*p.gpu), "misses":p.misses, "hits":p.hits,
+                            "swaps":c.swaps,"mailbox_writes":p.mailbox_writes.get(),"mailbox_reads":p.mailbox_reads.get(),
+                            "staged_prefill_experts":staged,"cpu_prefill_experts":cpu_prefill}));
+                    }
+                    c.save_profile()?;
+                }
+            }
         }
         Ok(())
     }

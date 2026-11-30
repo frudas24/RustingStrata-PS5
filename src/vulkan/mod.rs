@@ -797,6 +797,9 @@ impl Inner {
                         let free = self.heap_free(b, h);
                         let room = if local { free } else if self.ps5_gtt { free.min(host_room) } else { 0 };
                         if req.size > room {
+                            if std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some() {
+                                eprintln!("r15_heap_shortfall,heap={h},requested={bytes},required={},room={room},shortfall={}", req.size, req.size-room);
+                            }
                             last_err = anyhow::anyhow!("PS5 heap {h}: need {} MiB, budget {} MiB", req.size >> 20, room >> 20);
                             continue;
                         }

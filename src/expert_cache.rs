@@ -25,6 +25,49 @@ pub struct LayerExperts {
 
 struct Pool { buf: Buf, slot_bytes: usize, owner: Vec<(usize, usize)> }
 
+/// Experimental residency contract, selected once per model load. Legacy remains unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Residency { Legacy, Full, Mailbox, Partial }
+
+impl Residency {
+    fn parse(value: Option<&str>) -> anyhow::Result<Self> {
+        Ok(match value {
+            None => Self::Legacy,
+            Some("full") => Self::Full,
+            Some("mailbox") => Self::Mailbox,
+            Some("partial") => Self::Partial,
+            Some(v) => anyhow::bail!("invalid STRATA_PS5_R15_RESIDENCY={v:?}"),
+        })
+    }
+    fn name(self) -> &'static str {
+        match self { Self::Legacy => "legacy", Self::Full => "full", Self::Mailbox => "mailbox", Self::Partial => "partial" }
+    }
+    fn check_budget(self, budget: usize, total: usize, explicit: bool) -> anyhow::Result<()> {
+        match self {
+            Self::Legacy => (),
+            Self::Full | Self::Mailbox => anyhow::ensure!(total > 0 && budget >= total,
+                "R15 RESIDENCY_UNAVAILABLE: full pool needs {total} bytes, budget {budget}"),
+            Self::Partial => anyhow::ensure!(explicit && budget > 0 && budget < total,
+                "R15 partial requires an explicit positive STRATA_EXPERT_MB below full residency"),
+        }
+        Ok(())
+    }
+    fn fast(self, full: bool, optional: bool) -> bool { full && optional && self != Self::Mailbox }
+}
+
+/// A pool may group whole layers of equal slot size. Smaller pools can fit
+/// separate heaps without sacrificing experts; never split one layer's table.
+fn pool_index(specs: &mut Vec<(usize, usize)>, slot_bytes: usize, n: usize, limit: usize, strict: bool) -> anyhow::Result<usize> {
+    let layer_bytes = slot_bytes.checked_mul(n).ok_or_else(|| anyhow::anyhow!("expert layer size overflow"))?;
+    anyhow::ensure!(!strict || (layer_bytes > 0 && layer_bytes <= limit),
+        "R15 layer needs {layer_bytes} bytes, exceeds pool cap {limit}");
+    let pid = specs.iter().position(|&(sb,cnt)| sb == slot_bytes && cnt.checked_add(n)
+        .and_then(|count| count.checked_mul(sb)).is_some_and(|bytes| bytes <= limit))
+        .unwrap_or_else(|| { specs.push((slot_bytes,0)); specs.len()-1 });
+    specs[pid].1 = specs[pid].1.checked_add(n).ok_or_else(|| anyhow::anyhow!("expert pool count overflow"))?;
+    Ok(pid)
+}
+
 pub struct ExpertCache {
     pools: Vec<Pool>,
     layers: Vec<Option<LayerExperts>>,
@@ -46,6 +89,9 @@ pub struct ExpertCache {
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
     pub swaps: usize,
+    residency: Residency,
+    r15_staged: std::cell::Cell<usize>,
+    r15_cpu_prefill: std::cell::Cell<usize>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -68,7 +114,21 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let residency = match std::env::var("STRATA_PS5_R15_RESIDENCY") {
+            Ok(v) => Residency::parse(Some(&v))?,
+            Err(std::env::VarError::NotPresent) => Residency::Legacy,
+            Err(e) => return Err(e.into()),
+        };
+        let pool_cap = match std::env::var("STRATA_PS5_R15_POOL_MB") {
+            Ok(v) => {
+                anyhow::ensure!(residency != Residency::Legacy, "R15 pool cap requires an explicit residency regime");
+                let mb: usize = v.parse()?;
+                anyhow::ensure!([512,1024,2048].contains(&mb), "R15 pool cap must be 512, 1024 or 2048 MiB");
+                mb << 20
+            }
+            Err(std::env::VarError::NotPresent) => 2048 << 20,
+            Err(e) => return Err(e.into()),
+        };
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
         let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
         for il in 0..n_layers {
@@ -80,17 +140,20 @@ impl ExpertCache {
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
-            let pid = pool_specs
-                .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
-                .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
-                    pool_specs.len() - 1
-                });
-            pool_specs[pid].1 += n;
+            let pid = pool_index(&mut pool_specs, off, n, pool_cap, residency != Residency::Legacy)?;
             layers.push(Some((pid, mats)));
         }
-        let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
+        let total = pool_specs.iter().try_fold(0usize, |sum, &(b,k)| b.checked_mul(k).and_then(|bytes| sum.checked_add(bytes)))
+            .ok_or_else(|| anyhow::anyhow!("expert pool total overflow"))?;
+        if residency != Residency::Legacy {
+            anyhow::ensure!(gpu.ps5_preset() && gpu.name() == "vulkan" && gpu.moe_mailbox_optional(), "R15 requires PS5 Vulkan mailbox support");
+            anyhow::ensure!(std::env::var_os("STRATA_FIXED_EXPERTS").is_some(), "R15 requires fixed expert placement");
+            anyhow::ensure!(range.start == 0 && range.end == c.n_layer, "R15 requires one device and no MTP experts");
+        }
+        if residency != Residency::Legacy {
+            eprintln!("r15_alloc_plan,{}", serde_json::json!({"mode":residency.name(),"budget_bytes":budget,"full_bytes":total,"pool_cap_bytes":pool_cap,"pools":pool_specs}));
+        }
+        residency.check_budget(budget, total, std::env::var_os("STRATA_EXPERT_MB").is_some())?;
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
         let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
@@ -111,11 +174,16 @@ impl ExpertCache {
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
         let pools = loop {
             let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = (frac * k as f64) as usize;
+                let slots = if residency == Residency::Legacy { (frac * k as f64) as usize }
+                    else if residency == Residency::Partial { ((budget as u128 * k as u128) / total as u128) as usize }
+                    else { k };
                 Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
                 Ok(p) => break p,
+                Err(e) if residency != Residency::Legacy => {
+                    return Err(e.context(format!("R15 RESIDENCY_UNAVAILABLE: {} requested; no smaller-pool fallback", residency.name())));
+                }
                 Err(e) if frac > 0.01 => {
                     crate::say!("expert slots: {e:#}; trying {:.0} MB", 0.9 * frac * total as f64 / 1048576.0);
                     frac *= 0.9;
@@ -134,7 +202,7 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
+        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0, residency, r15_staged: Default::default(), r15_cpu_prefill: Default::default() };
         // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
         order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
@@ -154,6 +222,9 @@ impl ExpertCache {
             cache.place(m, gpu, i / n, i % n, slot, false)?;
         }
         for il in 0..cache.layers.len() { cache.sync_table(gpu, il)?; }
+        if residency != Residency::Legacy {
+            anyhow::ensure!(cache.resident_count() > 0 && cache.fully_resident() == (residency != Residency::Partial), "R15 RESIDENCY_UNAVAILABLE: actual pool differs from requested regime");
+        }
         Ok(cache)
     }
 
@@ -194,6 +265,34 @@ impl ExpertCache {
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
+
+    pub fn fast_path(&self, gpu: &dyn Backend) -> bool { self.residency.fast(self.fully_resident(), gpu.moe_mailbox_optional()) }
+    pub fn r15_active(&self) -> bool { self.residency != Residency::Legacy }
+    /// Exact placement, not device addresses: reproducible across processes. Logs are
+    /// outside timed inference; callers can hash this canonical representation.
+    pub fn r15_snapshot(&self, gpu: &dyn Backend) -> serde_json::Value {
+        serde_json::json!({"mode":self.residency.name(), "resident":self.resident_count(), "total":self.total_experts(),
+            "fast":self.fast_path(gpu), "pools":self.pools.iter().map(|p| [p.slot_bytes, p.buf.len(), p.owner.len()]).collect::<Vec<_>>(),
+            "layers":self.layers.iter().map(|l| l.as_ref().map(|l| serde_json::json!({"pool":l.pool,"slots":l.table}))).collect::<Vec<_>>()})
+    }
+    /// Read back every actual device routing table at the diagnostic boundaries.
+    pub fn r15_verify_tables(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        for (il, l) in self.layers.iter().enumerate() {
+            if let Some(l) = l {
+                anyhow::ensure!(gpu.get::<i32>(&l.table_dev, 0, l.table.len())? == l.table,
+                    "R15 routing table differs from host placement at layer {il}");
+            }
+        }
+        Ok(())
+    }
+    pub fn r15_prefill(&self, staged: usize, cpu: usize) {
+        if self.r15_active() {
+            self.r15_staged.set(self.r15_staged.get().saturating_add(staged));
+            self.r15_cpu_prefill.set(self.r15_cpu_prefill.get().saturating_add(cpu));
+        }
+    }
+    pub fn r15_prefill_counts(&self) -> (usize, usize) { (self.r15_staged.get(), self.r15_cpu_prefill.get()) }
+
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
     pub fn layers_len(&self) -> usize { self.layers.len() }
@@ -370,7 +469,7 @@ mod tests {
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, residency: Residency::Legacy, r15_staged: Default::default(), r15_cpu_prefill: Default::default() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -378,6 +477,45 @@ mod tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn r15_pool_geometry_preserves_every_expert() {
+        for limit in [512,1024,2048] {
+            let mut specs = vec![];
+            let mut counts = vec![];
+            for sb in [80,80,64,80,64,80,64,80,80,64] {
+                let pid = pool_index(&mut specs,sb,4,limit,true).unwrap();
+                if counts.len() <= pid { counts.resize(pid+1,0); }
+                counts[pid] += 4;
+            }
+            assert_eq!(counts.iter().sum::<usize>(),40);
+            assert_eq!(specs.iter().map(|(b,k)| b*k).sum::<usize>(),2944);
+            assert!(specs.iter().all(|(b,k)| b*k<=limit));
+        }
+        assert!(pool_index(&mut vec![], 513, 1, 512, true).is_err());
+        assert!(pool_index(&mut vec![], usize::MAX, 2, 512, true).is_err());
+        assert!(pool_index(&mut vec![], 513, 1, 512, false).is_ok());
+    }
+
+    #[test]
+    fn r15_residency_contract() {
+        assert_eq!(Residency::parse(None).unwrap(), Residency::Legacy);
+        for bad in ["", "off", "FULL", "auto", "1"] { assert!(Residency::parse(Some(bad)).is_err()); }
+        for mode in [Residency::Full, Residency::Mailbox] {
+            assert!(mode.check_budget(100, 100, false).is_ok());
+            assert!(mode.check_budget(99, 100, true).is_err());
+            assert!(mode.check_budget(0, 0, false).is_err());
+            assert!(!mode.fast(false, true));
+            assert!(!mode.fast(true, false));
+        }
+        assert!(Residency::Full.fast(true, true));
+        assert!(!Residency::Mailbox.fast(true, true));
+        assert!(Residency::Legacy.fast(true, true));
+        assert!(Residency::Partial.check_budget(99, 100, true).is_ok());
+        for (b,t,e) in [(0,100,true),(100,100,true),(99,100,false)] {
+            assert!(Residency::Partial.check_budget(b,t,e).is_err());
+        }
     }
 
     #[test]

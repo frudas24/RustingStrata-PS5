@@ -1146,18 +1146,29 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
+        let r15 = std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
+        if r15 {
+            ensure!(c.is_moe() && k == 0 && !mtp && ns == 1 && range.start == 0 && range.end == c.n_layer,
+                "R15 requires a single-slot, single-device MoE with speculation disabled");
+        }
         let cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
+            let explicit = if r15 {
+                match std::env::var("STRATA_EXPERT_MB") {
+                    Ok(v) => Some(v.parse::<usize>().context("invalid R15 STRATA_EXPERT_MB")?),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(e) => return Err(e.into()),
+                }
+            } else { std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()) };
+            let budget = match explicit {
                 Some(mb) => {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
-                    let requested = mb.saturating_mul(1 << 20);
+                    let requested = if r15 { mb.checked_mul(1 << 20).context("R15 expert budget overflow")? } else { mb.saturating_mul(1 << 20) };
                     if std::env::var("STRATA_PS5").is_ok_and(|v| v == "1") {
-                        requested.min(free1.saturating_sub(vram_margin))
+                        let available = free1.saturating_sub(vram_margin);
+                        if r15 { ensure!(requested <= available, "R15 RESIDENCY_UNAVAILABLE: explicit expert budget {requested} exceeds {available}"); }
+                        requested.min(available)
                     } else { requested }
                 }
                 None => free1.saturating_sub(vram_margin),
@@ -1193,6 +1204,11 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let ps5_r4 = crate::ps5_r4::Policy::from_env(gpu.ps5_preset())?;
+        if let Some(ca) = cache.as_ref().filter(|c| c.r15_active()) {
+            ensure!(ps5_r4.is_none(), "R15 requires R4 disabled");
+            ca.r15_verify_tables(&*gpu)?;
+            eprintln!("r15_residency_start,{}", ca.r15_snapshot(&*gpu));
+        }
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
@@ -3097,7 +3113,7 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
-        let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
+        let fast = h.eagle.is_some() || self.cache.as_ref().is_some_and(|c| c.fast_path(&*self.gpu));
         let short_on = head && allow_short && h.hc_head.is_none() && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = if fast { 0 } else { h.worker.as_mut().unwrap().begin() };
         let g = &self.gpu;
@@ -3529,7 +3545,7 @@ impl<'a> GpuModel<'a> {
                     // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
                     // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
                     // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
-                    let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                    let fast = cache.fast_path(&**g);
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
                     let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
@@ -3615,7 +3631,7 @@ impl<'a> GpuModel<'a> {
     /// write or read, no `record`, no `adapt` (issue #34 R2). Recomputed on every call (after the load and after every
     /// `adapt`), so the flag can never disagree with the placement tables.
     pub fn expert_fast_path(&self) -> bool {
-        self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional()
+        self.cache.as_ref().is_some_and(|c| c.fast_path(&*self.gpu))
     }
 
     /// Serve policy: follow the reply, not the prompt, in the expert placement after each prefill. `serve` turns it on;
