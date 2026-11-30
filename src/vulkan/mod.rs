@@ -16,6 +16,16 @@ mod ps5_r2;
 mod ps5_r3;
 mod ps5_r5;
 
+/// A rejected live heap budget, distinct from a driver or synchronization failure.
+#[derive(Debug)]
+pub(crate) struct Ps5HeapBudgetExceeded { heap: usize, required: u64, room: u64 }
+impl std::fmt::Display for Ps5HeapBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PS5 heap {}: need {} MiB, budget {} MiB", self.heap, self.required >> 20, self.room >> 20)
+    }
+}
+impl std::error::Error for Ps5HeapBudgetExceeded {}
+
 // Diagnostic only: no clock reads, allocation logs or extra synchronization when off.
 fn r13_mem_trace() -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -800,7 +810,7 @@ impl Inner {
                             if std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some() {
                                 eprintln!("r15_heap_shortfall,heap={h},requested={bytes},required={},room={room},shortfall={}", req.size, req.size-room);
                             }
-                            last_err = anyhow::anyhow!("PS5 heap {h}: need {} MiB, budget {} MiB", req.size >> 20, room >> 20);
+                            last_err = Ps5HeapBudgetExceeded { heap: h, required: req.size, room }.into();
                             continue;
                         }
                     }
@@ -1625,6 +1635,7 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     fn ps5_preset(&self) -> bool { self.0.ps5 }
+    fn ps5_heap_budget_guard(&self) -> bool { self.0.ps5 && self.0.budget }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())

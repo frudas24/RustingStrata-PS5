@@ -680,6 +680,16 @@ impl<'a> GpuModel<'a> {
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize) -> anyhow::Result<GpuModel<'a>> {
         let c = &m.cfg;
+        let r15 = std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
+        ensure!(r15 || std::env::var_os("STRATA_PS5_R15_POOL_MB").is_none(), "R15 pool cap requires an explicit residency regime");
+        if r15 {
+            // Check the requested slot/draft counts before the loader can reduce them.
+            ensure!(c.is_moe() && k == 0 && ns == 1 && range.start == 0 && range.end == c.n_layer,
+                "R15 requires a single-slot, single-device MoE with speculation disabled");
+            ensure!(gpu.ps5_preset() && gpu.name() == "vulkan" && gpu.moe_mailbox_optional() && gpu.ps5_heap_budget_guard(),
+                "R15 requires PS5 Vulkan with live heap budgets and mailbox support");
+            ensure!(crate::ps5_r4::Policy::from_env(gpu.ps5_preset())?.is_none(), "R15 requires R4 disabled");
+        }
         ensure!(ns == 1 || c.hc_n == 0 && c.n_embd_ple == 0 && c.idx_top_k == 0, "--parallel: not supported for this model (hyper-connections, PLE or QSA)");
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
@@ -1146,11 +1156,6 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
-        let r15 = std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
-        if r15 {
-            ensure!(c.is_moe() && k == 0 && !mtp && ns == 1 && range.start == 0 && range.end == c.n_layer,
-                "R15 requires a single-slot, single-device MoE with speculation disabled");
-        }
         let cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
@@ -1165,7 +1170,7 @@ impl<'a> GpuModel<'a> {
                 Some(mb) => {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     let requested = if r15 { mb.checked_mul(1 << 20).context("R15 expert budget overflow")? } else { mb.saturating_mul(1 << 20) };
-                    if std::env::var("STRATA_PS5").is_ok_and(|v| v == "1") {
+                    if r15 || std::env::var("STRATA_PS5").is_ok_and(|v| v == "1") {
                         let available = free1.saturating_sub(vram_margin);
                         if r15 { ensure!(requested <= available, "R15 RESIDENCY_UNAVAILABLE: explicit expert budget {requested} exceeds {available}"); }
                         requested.min(available)
@@ -3630,6 +3635,8 @@ impl<'a> GpuModel<'a> {
     /// Whether this part's experts are all in VRAM and the backend takes `mb = 0`: no worker request, no mailbox
     /// write or read, no `record`, no `adapt` (issue #34 R2). Recomputed on every call (after the load and after every
     /// `adapt`), so the flag can never disagree with the placement tables.
+    pub fn r15_cpu_pairs(&self) -> Option<u64> { self.worker.as_ref()?.r15_computed_pairs() }
+
     pub fn expert_fast_path(&self) -> bool {
         self.cache.as_ref().is_some_and(|c| c.fast_path(&*self.gpu))
     }

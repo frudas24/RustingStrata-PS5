@@ -15,19 +15,30 @@ spec=importlib.util.spec_from_file_location('causal',HERE/'r15-causal.py');c=imp
 r=c.residency
 
 
+SLOT = 200 << 20
+PARTIAL_MB = 600
+
 def evidence(mode='full'):
     full=mode!='partial'
-    p=dict(mode=mode,resident=4 if full else 3,total=4,fast=mode=='full',pools=[[128,512 if full else 384,4 if full else 3]],layers=[dict(pool=0,slots=[0,1]),dict(pool=0,slots=[2,3 if full else -1])])
-    e=dict(placement=copy.deepcopy(p),hits=16,misses=0 if full else 2,swaps=0,mailbox_writes=0 if mode=='full' else 2,mailbox_reads=0 if mode=='full' else 8,staged_prefill_experts=0 if full else 3,cpu_prefill_experts=0)
+    p=dict(mode=mode,resident=4 if full else 3,total=4,fast=mode=='full',pools=[[SLOT,SLOT*(4 if full else 3),4 if full else 3]],layers=[dict(pool=0,slots=[0,1]),dict(pool=0,slots=[2,3 if full else -1])])
+    e=dict(placement=copy.deepcopy(p),hits=16,misses=0 if full else 2,swaps=0,mailbox_writes=0 if mode=='full' else 2,mailbox_reads=0 if mode=='full' else 8,staged_prefill_experts=0 if full else 3,cpu_prefill_experts=0,cpu_decode_pairs=0 if full else 2,worker_resumes=0)
     return p,e
 
 
-def log(p,e):return 'r15_residency_start,'+json.dumps(p)+'\nr15_residency_end,'+json.dumps(e)+'\n'
+def plan(mode='full',cap=2048):
+    return dict(mode=mode,budget_bytes=(PARTIAL_MB<<20) if mode=='partial' else 4*SLOT,
+                full_bytes=4*SLOT,pool_cap_bytes=cap<<20,pools=[[SLOT,2],[SLOT,2]] if cap==512 else [[SLOT,4]])
+
+def log(p,e,allocation=None):
+    return 'r15_alloc_plan,'+json.dumps(allocation if allocation is not None else plan(p['mode']))+'\nr15_residency_start,'+json.dumps(p)+'\nr15_residency_end,'+json.dumps(e)+'\n'
+
+def validate(text,mode,**kw):
+    return r.validate(text,mode,partial_mb=PARTIAL_MB if mode=='partial' else None,**kw)
 
 
 class Residency(unittest.TestCase):
     def test_three_regimes(self):
-        results={m:r.validate(log(*evidence(m)),m) for m in ('full','mailbox','partial')}
+        results={m:validate(log(*evidence(m)),m) for m in ('full','mailbox','partial')}
         self.assertEqual(results['full']['placement_sha256'],results['mailbox']['placement_sha256'])
         self.assertNotEqual(results['full']['placement_sha256'],results['partial']['placement_sha256'])
         with self.assertRaises(ValueError):r.same(results['full'],results['mailbox'])
@@ -38,13 +49,41 @@ class Residency(unittest.TestCase):
         for edit in mutations:
             p,e=evidence();edit(p);e['placement']=copy.deepcopy(p)
             with self.assertRaises(ValueError):r.validate(log(p,e),'full')
-        for k in ('swaps','misses','mailbox_reads','mailbox_writes','staged_prefill_experts','cpu_prefill_experts'):
+        for k in ('swaps','misses','mailbox_reads','mailbox_writes','staged_prefill_experts','cpu_prefill_experts','cpu_decode_pairs','worker_resumes'):
             p,e=evidence();e[k]=1
             with self.assertRaises(ValueError):r.validate(log(p,e),'full')
         for mode in ('partial','mailbox'):
-            for key in ('mailbox_reads','mailbox_writes')+ (('misses','staged_prefill_experts') if mode=='partial' else ()):
+            for key in ('mailbox_reads','mailbox_writes')+ (('misses','staged_prefill_experts','cpu_decode_pairs') if mode=='partial' else ()):
                 p,e=evidence(mode);e[key]=0
-                with self.assertRaises(ValueError):r.validate(log(p,e),mode)
+                with self.assertRaises(ValueError):validate(log(p,e),mode)
+
+    def test_plan_mutations(self):
+        p,e=evidence()
+        for field,value in [('pool_cap_bytes',512<<20),('budget_bytes',1),('full_bytes',4*SLOT+1),('mode','mailbox'),('pools',[[SLOT,3]]),('pools',[[SLOT+1,4]])]:
+            bad=plan();bad[field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):r.validate(log(p,e,bad),'full')
+        with self.assertRaises(ValueError):r.validate(log(p,e),'full',pool_mb=512)
+        p,e=evidence('partial')
+        with self.assertRaises(ValueError):r.validate(log(p,e),'partial',partial_mb=PARTIAL_MB+1)
+        p,e=evidence();p['pools']=[[SLOT,2*SLOT,2],[SLOT,2*SLOT,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
+        self.assertEqual(r.validate(log(p,e,plan(cap=512)),'full',pool_mb=512)['topology_sha256'],r.topology_hash(evidence()[0]))
+        # The same layout under cap=2048 must be rejected: it should have coalesced.
+        bad=plan();bad['pools']=[[SLOT,2],[SLOT,2]]
+        with self.assertRaisesRegex(ValueError,'grouping'):r.validate(log(p,e,bad),'full')
+
+    def test_empty_partial_pool_and_rounded_slots(self):
+        # Two different whole-layer slot sizes: a small budget can round one pool to zero slots.
+        # A positive total resident count is still required; no fake resident in the empty pool.
+        p=dict(mode='partial',resident=1,total=4,fast=False,pools=[[1<<20,0,0],[2<<20,2<<20,1]],layers=[dict(pool=0,slots=[-1,-1]),dict(pool=1,slots=[0,-1])])
+        # With the runtime's proportional formula and equal pool counts, unequal rounded counts
+        # would be impossible; reject this seemingly plausible placement.
+        e=evidence('partial')[1];e['placement']=copy.deepcopy(p)
+        alloc=dict(mode='partial',budget_bytes=3<<20,full_bytes=6<<20,pool_cap_bytes=2048<<20,pools=[[1<<20,2],[2<<20,2]])
+        with self.assertRaises(ValueError):r.validate(log(p,e,alloc),'partial',partial_mb=3)
+        # Different pool sizes (two layers in pool 1) do permit zero versus one slot.
+        p['total']=6;p['pools'][1]=[2<<20,2<<20,1];p['layers'].append(dict(pool=1,slots=[-1,-1]));e['placement']=copy.deepcopy(p)
+        alloc.update(full_bytes=10<<20,pools=[[1<<20,2],[2<<20,4]])
+        self.assertEqual(r.validate(log(p,e,alloc),'partial',partial_mb=3)['resident'],1)
 
     def test_placement_drift(self):
         p,e=evidence();e['placement']['layers'][0]['slots'].reverse()
@@ -85,17 +124,17 @@ class Residency(unittest.TestCase):
             def run(cmd,env,path,*_):
                 mode=env['STRATA_PS5_R15_RESIDENCY'];iq=int(env['STRATA_PS5_R12_IQ_INT_TILE']);p,e=evidence(mode)
                 if env['STRATA_PS5_R15_POOL_MB']=='512' and mode=='full':
-                    p['pools']=[[128,256,2],[128,256,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
+                    p['pools']=[[SLOT,2*SLOT,2],[SLOT,2*SLOT,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
                 marks=r14.dense_marks(0,'both')|r14.r13.expected(iq,'off')
-                path.write_text(log(p,e)+''.join(f'PS5 R6 exercised: {m}\n' for m in marks))
+                path.write_text(log(p,e,plan(mode,int(env['STRATA_PS5_R15_POOL_MB'])))+''.join(f'PS5 R6 exercised: {m}\n' for m in marks))
                 raw=[4.,3.,2.,1.,0.];base=struct.pack('<5f',*raw);changed=struct.pack('<5f',3.,4.,2.,1.,0.) if mode=='partial' else base
                 Path(cmd[cmd.index('--fixed-logits')+1]).write_bytes((base+changed)*2)
                 import math
                 lse=math.log(sum(math.exp(x) for x in raw));sample=dict(top5=[[i,4-i-lse] for i in range(5)],tokens=[1],predictions=[1 if mode=='partial' else 0],stopped=False)
                 stat=dict(min=100,mean=100,max=100)
-                rec=dict(schema='strata.bench.v1',backend='vulkan',device=[0],model=dict(path=str(model)),ctx=8192,chunk=512,kv='q8',kv_k='q8',kv_v='q8',drafts=dict(made=0,accepted=0),mtp=0,tg=1,reps=2,r14_decode='fixed_logits',r14_vocab=5,r14_logit_rows=4,results=[dict(pp=2,prefill_tok_s=stat,decode_tok_s=stat)],r6=dict(threads=6,short=32,rows=[dict(pp=2,input_ids=[1,2],continuation_ids=[1],samples=[sample,sample])]))
+                rec=dict(schema='strata.bench.v1',backend='vulkan',device=[0],model=dict(path=str(model)),ctx=8192,chunk=512,kv='q8',kv_k='q8',kv_v='q8',drafts=dict(made=0,accepted=0),mtp=0,tg=1,reps=2,r14_decode='fixed_logits',r14_vocab=5,r14_logit_rows=4,results=[dict(pp=32,prefill_tok_s=stat,decode_tok_s=stat)],r6=dict(threads=6,short=32,rows=[dict(pp=32,input_ids=[1,2]*16,continuation_ids=[1],samples=[sample,sample])]))
                 Path(cmd[cmd.index('--json-out')+1]).write_text(json.dumps(rec));return {}
-            argv=['r15','--model',str(model),'--bin',str(binary),'--corpus',str(corpus),'--out',str(out),'--pp','2','--tg','1','--partial-mb','1']
+            argv=['r15','--model',str(model),'--bin',str(binary),'--corpus',str(corpus),'--out',str(out),'--pp','32','--tg','1','--partial-mb',str(PARTIAL_MB)]
             with patch.object(sys,'argv',argv),patch.object(r6,'identity',return_value={'test':True}),patch.object(r6,'evidence',return_value={}),patch.object(r6,'run_child',side_effect=run):
                 self.assertEqual(c.main(),0)
             result=json.loads((out/'summary.json').read_text());self.assertTrue(result['validated']);self.assertFalse(result['scored'])
@@ -109,10 +148,41 @@ class Residency(unittest.TestCase):
                 result=json.loads((dest/'summary.json').read_text());self.assertTrue(result['validated']);self.assertEqual(result['cross_geometry_validated'],mode=='--allocation-only')
                 self.assertEqual(len(result['runs']),3 if mode=='--allocation-only' else 1)
 
+    def test_strict_r14_campaign_and_cross_reference(self):
+        r6=c.r6; r14=c.r14
+        spec=importlib.util.spec_from_file_location('r14_fixture',HERE/'check-r14.py')
+        fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);model=root/'model';binary=root/'engine'
+            model.write_bytes(b'model');binary.write_bytes(b'engine')
+            def child(cmd,env,path,*_):
+                tile=int(env['STRATA_PS5_R14_DENSE_TILE']);iq=int(env['STRATA_PS5_R12_IQ_INT_TILE'])
+                self.assertEqual(env['STRATA_PS5_R15_RESIDENCY'],'full')
+                self.assertEqual(env['STRATA_PS5_R15_POOL_MB'],'512')
+                p,e=evidence();p['pools']=[[SLOT,2*SLOT,2],[SLOT,2*SLOT,2]];p['layers'][1]=dict(pool=1,slots=[0,1]);e['placement']=copy.deepcopy(p)
+                path.write_text('PS5 profile: GTT true, mapped upload true\nPS5 fresh weights: mapped 1 bytes, staged 1 bytes\n'+log(p,e,plan(cap=512))+fixture.text(r14.dense_marks(tile,'both')|r14.r13.expected(iq,'off')))
+                rec=fixture.record();rec['model']['path']=str(model)
+                rate=115 if tile else 100;rec['results'][0]['prefill_tok_s']=dict(min=rate,mean=rate,max=rate)
+                if '--fixed-logits' in cmd:
+                    rec.update(r14_decode='fixed_logits',r14_logit_rows=6)
+                    Path(cmd[cmd.index('--fixed-logits')+1]).write_bytes(struct.pack('<5f',4.,3.,2.,1.,0.)*6)
+                Path(cmd[cmd.index('--json-out')+1]).write_text(json.dumps(rec));return {}
+            argv=['r14','--model',str(model),'--bin',str(binary),'--tile','64','--ctx','65536','--pp','65024','--tg','2','--reps','2','--require-full-residency','--r15-pool-mb','512']
+            with patch.object(r6,'identity',return_value={'mock':True}),patch.object(r6,'run_child',side_effect=child):
+                with patch.object(sys,'argv',argv+['--mode','bench','--out',str(root/'bench')]):self.assertEqual(r14.main(),0)
+                with patch.object(sys,'argv',argv+['--mode','quality','--bench-reference',str(root/'bench'),'--out',str(root/'quality')]):self.assertEqual(r14.main(),0)
+                summary=json.loads((root/'quality'/'summary.json').read_text());self.assertTrue(summary['greedy_cross_validated'])
+                path=root/'bench'/'prose-4-tile0-iq64.log';txt=path.read_text();path.write_text(txt.replace('"pool_cap_bytes": 536870912','"pool_cap_bytes": 2147483648'))
+                with patch.object(sys,'argv',argv+['--mode','quality','--bench-reference',str(root/'bench'),'--out',str(root/'bad')]):self.assertEqual(r14.main(),1)
+                self.assertIn('pool cap',json.loads((root/'bad'/'summary.json').read_text())['error'])
+
     def test_failure_classification(self):
         with tempfile.TemporaryDirectory() as d:
-            path=Path(d)/'log';path.write_text('Error: R15 RESIDENCY_UNAVAILABLE: no smaller-pool fallback')
-            with patch.object(c.r6,'run_child',side_effect=c.r6.Reject('child failed')):
+            path=Path(d)/'log';path.write_text('[01:02:03] error: loading the model onto the GPU failed: R15 RESIDENCY_UNAVAILABLE: no smaller-pool fallback')
+            for failure in ('timeout','child exited -11; see log','available RAM fell below 1024 MiB'):
+                with patch.object(c.r6,'run_child',side_effect=c.r6.Reject(failure)):
+                    with self.assertRaisesRegex(c.r6.Reject, failure):r.run_child(c.r6,[],{},path,1,128)
+            with patch.object(c.r6,'run_child',side_effect=c.r6.Reject('child exited 1; see log')):
                 with self.assertRaises(r.ResidencyUnavailable):r.run_child(c.r6,[],{},path,1,128)
                 path.write_text(path.read_text()+'\nVulkan buffer retirement failed;')
                 with self.assertRaisesRegex(c.r6.Reject,'retirement'):r.run_child(c.r6,[],{},path,1,128)

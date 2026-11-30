@@ -6,6 +6,7 @@ use crate::backend::{Backend, Buf};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use std::path::PathBuf;
+use anyhow::Context;
 
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
@@ -66,6 +67,22 @@ fn pool_index(specs: &mut Vec<(usize, usize)>, slot_bytes: usize, n: usize, limi
         .unwrap_or_else(|| { specs.push((slot_bytes,0)); specs.len()-1 });
     specs[pid].1 = specs[pid].1.checked_add(n).ok_or_else(|| anyhow::anyhow!("expert pool count overflow"))?;
     Ok(pid)
+}
+
+fn strict_pool_slots(mode: Residency, budget: usize, total: usize, specs: &[(usize, usize)]) -> anyhow::Result<Vec<usize>> {
+    anyhow::ensure!(mode != Residency::Legacy && total > 0, "R15 invalid strict pool plan");
+    let mut bytes = 0usize;
+    let mut any = false;
+    let mut result = Vec::with_capacity(specs.len());
+    for &(size, count) in specs {
+        let slots = if mode == Residency::Partial { ((budget as u128 * count as u128) / total as u128) as usize } else { count };
+        anyhow::ensure!(slots <= count && slots <= i32::MAX as usize && size > 0, "R15 slot count or size out of range");
+        bytes = size.checked_mul(slots).and_then(|v| bytes.checked_add(v)).context("R15 allocated pool bytes overflow")?;
+        any |= slots > 0;
+        result.push(slots);
+    }
+    anyhow::ensure!(bytes <= budget && any, "R15 RESIDENCY_UNAVAILABLE: strict pool budget has no usable placement");
+    Ok(result)
 }
 
 pub struct ExpertCache {
@@ -138,7 +155,8 @@ impl ExpertCache {
             for (i, name) in MATS.iter().enumerate() {
                 let t = m.w.layer(il, name)?.expert(0, n);
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
-                off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
+                off = off.checked_add(t.data.len()).and_then(|v| v.checked_next_multiple_of(16))
+                    .ok_or_else(|| anyhow::anyhow!("expert slot size overflow"))?;  // GEMV kernels read 8-byte words
             }
             let pid = pool_index(&mut pool_specs, off, n, pool_cap, residency != Residency::Legacy)?;
             layers.push(Some((pid, mats)));
@@ -146,7 +164,7 @@ impl ExpertCache {
         let total = pool_specs.iter().try_fold(0usize, |sum, &(b,k)| b.checked_mul(k).and_then(|bytes| sum.checked_add(bytes)))
             .ok_or_else(|| anyhow::anyhow!("expert pool total overflow"))?;
         if residency != Residency::Legacy {
-            anyhow::ensure!(gpu.ps5_preset() && gpu.name() == "vulkan" && gpu.moe_mailbox_optional(), "R15 requires PS5 Vulkan mailbox support");
+            anyhow::ensure!(gpu.ps5_preset() && gpu.name() == "vulkan" && gpu.moe_mailbox_optional() && gpu.ps5_heap_budget_guard(), "R15 requires PS5 Vulkan with live heap budgets and mailbox support");
             anyhow::ensure!(std::env::var_os("STRATA_FIXED_EXPERTS").is_some(), "R15 requires fixed expert placement");
             anyhow::ensure!(range.start == 0 && range.end == c.n_layer, "R15 requires one device and no MTP experts");
         }
@@ -172,17 +190,18 @@ impl ExpertCache {
 
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
+        let strict_slots = if residency == Residency::Legacy { None } else { Some(strict_pool_slots(residency, budget, total, &pool_specs)?) };
         let pools = loop {
-            let r = pool_specs.iter().map(|&(slot_bytes, k)| {
-                let slots = if residency == Residency::Legacy { (frac * k as f64) as usize }
-                    else if residency == Residency::Partial { ((budget as u128 * k as u128) / total as u128) as usize }
-                    else { k };
+            let r = pool_specs.iter().enumerate().map(|(i, &(slot_bytes, k))| {
+                let slots = strict_slots.as_ref().map_or_else(|| (frac * k as f64) as usize, |v| v[i]);
                 Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
             }).collect::<anyhow::Result<Vec<_>>>();
             match r {
                 Ok(p) => break p,
                 Err(e) if residency != Residency::Legacy => {
-                    return Err(e.context(format!("R15 RESIDENCY_UNAVAILABLE: {} requested; no smaller-pool fallback", residency.name())));
+                    // Do not disguise a device, allocation or synchronization failure as a budget mismatch.
+                    let label = if e.is::<crate::vulkan::Ps5HeapBudgetExceeded>() { "R15 RESIDENCY_UNAVAILABLE" } else { "R15 pool allocation failed" };
+                    return Err(e.context(format!("{label}: {} requested; no smaller-pool fallback", residency.name())));
                 }
                 Err(e) if frac > 0.01 => {
                     crate::say!("expert slots: {e:#}; trying {:.0} MB", 0.9 * frac * total as f64 / 1048576.0);
@@ -277,10 +296,31 @@ impl ExpertCache {
     }
     /// Read back every actual device routing table at the diagnostic boundaries.
     pub fn r15_verify_tables(&self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        self.r15_check_ownership()?;
         for (il, l) in self.layers.iter().enumerate() {
             if let Some(l) = l {
                 anyhow::ensure!(gpu.get::<i32>(&l.table_dev, 0, l.table.len())? == l.table,
                     "R15 routing table differs from host placement at layer {il}");
+            }
+        }
+        Ok(())
+    }
+    fn r15_check_ownership(&self) -> anyhow::Result<()> {
+        for (il, l) in self.layers.iter().enumerate() {
+            if let Some(l) = l {
+                let pool = self.pools.get(l.pool).context("R15 invalid layer pool")?;
+                for (e, &slot) in l.table.iter().enumerate() {
+                    anyhow::ensure!(slot == -1 || (slot >= 0 && pool.owner.get(slot as usize) == Some(&(il, e))),
+                        "R15 owner/table mismatch at layer {il} expert {e}");
+                }
+            }
+        }
+        for (pid, pool) in self.pools.iter().enumerate() {
+            anyhow::ensure!(pool.slot_bytes > 0 && pool.owner.len().checked_mul(pool.slot_bytes) == Some(pool.buf.len()),
+                "R15 pool owner count differs from logical capacity");
+            for (slot, &(il,e)) in pool.owner.iter().enumerate() {
+                anyhow::ensure!(self.layer(il).is_some_and(|l| l.pool == pid && i32::try_from(slot).is_ok_and(|s| l.table.get(e) == Some(&s))),
+                    "R15 pool {pid} slot {slot} has no matching routing entry");
             }
         }
         Ok(())
@@ -496,6 +536,32 @@ mod tests {
         assert!(pool_index(&mut vec![], 513, 1, 512, true).is_err());
         assert!(pool_index(&mut vec![], usize::MAX, 2, 512, true).is_err());
         assert!(pool_index(&mut vec![], 513, 1, 512, false).is_ok());
+    }
+
+    #[test]
+    fn r15_strict_slots_zero_rounding_and_bounds() {
+        let specs = [(1,2),(2,4)];
+        assert_eq!(strict_pool_slots(Residency::Full,10,10,&specs).unwrap(),vec![2,4]);
+        assert_eq!(strict_pool_slots(Residency::Partial,3,10,&specs).unwrap(),vec![0,1]);
+        assert!(strict_pool_slots(Residency::Partial,1,10,&specs).is_err());
+        assert!(strict_pool_slots(Residency::Full,9,10,&specs).is_err());
+        assert!(strict_pool_slots(Residency::Full,usize::MAX,usize::MAX,&[(usize::MAX,2)]).is_err());
+        assert!(strict_pool_slots(Residency::Full,usize::MAX,usize::MAX,&[(1,i32::MAX as usize+1)]).is_err());
+    }
+
+    #[test]
+    fn r15_owner_contract_is_bidirectional() {
+        let mut c = fake(2,2,2,None);
+        c.layers[1].as_mut().unwrap().table = vec![2,3];
+        c.r15_check_ownership().unwrap();
+        c.layers[1].as_mut().unwrap().table[0] = -1;
+        assert!(c.r15_check_ownership().is_err());
+        c.layers[1].as_mut().unwrap().table[0] = 2;
+        c.pools[0].owner.swap(2,3);
+        assert!(c.r15_check_ownership().is_err());
+        c.pools[0].owner.swap(2,3);
+        c.pools[0].owner.pop();
+        assert!(c.r15_check_ownership().is_err());
     }
 
     #[test]

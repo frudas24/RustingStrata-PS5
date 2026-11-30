@@ -47,6 +47,7 @@ pub struct CpuWorker {
     tx: Option<mpsc::Sender<u32>>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
+    r15_pairs: Option<Arc<AtomicU64>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -62,6 +63,9 @@ impl CpuWorker {
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (st, bn) = (stop.clone(), busy_ns.clone());
+        // Diagnostic only; count completed CPU expert/token pairs before publishing DONE.
+        let r15_pairs = std::env::var_os("STRATA_PS5_R15_RESIDENCY").map(|_| Arc::new(AtomicU64::new(0)));
+        let pairs = r15_pairs.clone();
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
         let layers = moe_layers.clone();
@@ -145,6 +149,9 @@ impl CpuWorker {
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
                     // mailbox through the BAR): y before DONE, and DONE out now.
                     if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
+                    if let Some(pairs) = &pairs {
+                        pairs.fetch_add(missed.len() as u64, Ordering::Relaxed);
+                    }
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
@@ -152,7 +159,7 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, r15_pairs, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -193,6 +200,7 @@ impl CpuWorker {
 
     /// Total time the worker spent computing experts.
     pub fn busy(&self) -> Duration { Duration::from_nanos(self.busy_ns.load(Ordering::Relaxed)) }
+    pub fn r15_computed_pairs(&self) -> Option<u64> { self.r15_pairs.as_ref().map(|p| p.load(Ordering::Relaxed)) }
 }
 
 /// Copies `out.len()` (a multiple of 4) words from 16-byte aligned `p`. On write-combining memory (the Vulkan BAR

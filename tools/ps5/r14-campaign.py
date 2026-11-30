@@ -221,7 +221,7 @@ def cross_check_greedy(root, task, enabled, tile, iq, types, k, s, model, flags,
         r6.require(request.get('mode')=='bench' and request.get('flags')==flags and request.get('knobs')==k,
                    'cross-mode reference dispatch/settings differ')
         text=log.read_text(errors='replace');r6.evidence(text,k);check_marks(text,tile,types,iq)
-        if residency is not None: r15.same(residency,r15.validate(text,'full'))
+        if residency is not None: r15.same(residency,r15.validate(text,'full',pool_mb=int(flags['STRATA_PS5_R15_POOL_MB'])))
         _,greedy,vocab,_=fixed_record(json.loads(record.read_text()),k,s,model,'fixed')
         r6.require(vocab==nv, 'cross-mode vocabulary differs')
         match(greedy,sig,True)
@@ -294,7 +294,7 @@ def main():
                 text=log.read_text(errors='replace'); evidence=r6.evidence(text,k);check_marks(text,tile,a.types,iq)
                 run=dict(memory=mem,evidence=evidence)
                 if a.require_full_residency:
-                    run['residency']=r15.validate(text,'full',require_decode=a.mode in ('bench','quality','profile'))
+                    run['residency']=r15.validate(text,'full',pool_mb=a.r15_pool_mb,require_decode=a.mode in ('bench','quality','profile'))
                     if residency_ref is None: residency_ref=run['residency']
                     else: r15.same(residency_ref,run['residency'])
                 if a.mode=='kld':

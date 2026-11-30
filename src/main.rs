@@ -392,9 +392,10 @@ impl Runner<'_> {
                     if c.r15_active() {
                         c.r15_verify_tables(&*p.gpu)?;
                         let (staged, cpu_prefill) = c.r15_prefill_counts();
+                        let cpu_pairs = p.r15_cpu_pairs().context("R15 missing CPU worker counters")?;
                         eprintln!("r15_residency_end,{}", json!({"placement":c.r15_snapshot(&*p.gpu), "misses":p.misses, "hits":p.hits,
                             "swaps":c.swaps,"mailbox_writes":p.mailbox_writes.get(),"mailbox_reads":p.mailbox_reads.get(),
-                            "staged_prefill_experts":staged,"cpu_prefill_experts":cpu_prefill}));
+                            "staged_prefill_experts":staged,"cpu_prefill_experts":cpu_prefill,"cpu_decode_pairs":cpu_pairs,"worker_resumes":p.resumed.get()}));
                     }
                     c.save_profile()?;
                 }
@@ -556,6 +557,12 @@ impl Engine {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
         }
         let aux_heads = m.cfg.n_nextn.max(usize::from(m.cfg.dflash.is_some() || m.draft_model.is_some()));
+        let r15 = std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
+        anyhow::ensure!(r15 || std::env::var_os("STRATA_PS5_R15_POOL_MB").is_none(), "R15 pool cap requires an explicit residency regime");
+        if r15 {
+            anyhow::ensure!(bk.as_ref().is_some_and(|b| b.len() == 1) && self.parallel <= 1 && self.mtp() == 0 && !ngram_cfg.is_enabled(),
+                "R15 requires one GPU, one slot and no speculation (CPU fallback is not a residency regime)");
+        }
         let Some(bk) = bk else {
             let (notes, _, mtp) = resolve_flags(false, self.parallel, self.mtp(), aux_heads)?;
             for n in notes { say!("{n}"); }
