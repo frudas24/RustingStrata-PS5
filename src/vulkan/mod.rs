@@ -796,6 +796,9 @@ impl Inner {
         let host_room = if budget.is_some() { self.ps5_host_room() } else { 0 };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
+        let r15_strict = self.ps5 && std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
+        // A later heap rejection must not hide an earlier driver allocation failure.
+        let mut r15_driver_err = None;
         let mut mem_ok = None;
         let mut nonlocal = false;
         'outer: for want in candidates {
@@ -807,7 +810,7 @@ impl Inner {
                         let free = self.heap_free(b, h);
                         let room = if local { free } else if self.ps5_gtt { free.min(host_room) } else { 0 };
                         if req.size > room {
-                            if std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some() {
+                            if r15_strict {
                                 eprintln!("r15_heap_shortfall,heap={h},requested={bytes},required={},room={room},shortfall={}", req.size, req.size-room);
                             }
                             last_err = Ps5HeapBudgetExceeded { heap: h, required: req.size, room }.into();
@@ -824,12 +827,21 @@ impl Inner {
                             nonlocal = wants == DEVICE && !self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
                             mem_ok = Some((m, i)); break 'outer;
                         }
-                        Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
+                        Err(e) => {
+                            let error = anyhow::Error::from(e).context(format!("allocate {bytes} bytes"));
+                            if r15_strict {
+                                if e == vk::Result::ERROR_DEVICE_LOST {
+                                    unsafe { self.dev.destroy_buffer(buf, None) };
+                                    return Err(error);
+                                }
+                                r15_driver_err = Some(error);
+                            } else { last_err = error; }
+                        }
                     }
                 }
             }
         }
-        let (mem, memory_type) = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
+        let (mem, memory_type) = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(r15_driver_err.unwrap_or(last_err)); } };
         if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
             unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None); }
             return Err(e.into());
