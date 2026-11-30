@@ -1,0 +1,66 @@
+test_reject_invalid (__main__.PhysicalGate.test_reject_invalid) ... ok
+test_valid (__main__.PhysicalGate.test_valid) ... ok
+test_copy_overlap_guard_before_recording (__main__.SourceOrder.test_copy_overlap_guard_before_recording) ... ok
+test_drop_commit_after_wait (__main__.SourceOrder.test_drop_commit_after_wait) ... ok
+test_readback_guard_before_recording (__main__.SourceOrder.test_readback_guard_before_recording) ... ok
+test_rejected_nesting_before_mutation (__main__.SourceOrder.test_rejected_nesting_before_mutation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 12.438s
+
+OK
+test_batch_gate_rejects_invalid_bytes_even_with_python_optimized (__main__.Launch.test_batch_gate_rejects_invalid_bytes_even_with_python_optimized) ... ok
+test_changed_corpus_rejected (__main__.Launch.test_changed_corpus_rejected) ... REJECT: corpus changed during quality arm
+ok
+test_changed_holdout_rejected (__main__.Launch.test_changed_holdout_rejected) ... prose-1-off
+REJECT: holdout changed during measurement
+ok
+test_child_cannot_finish_after_deadline (__main__.Launch.test_child_cannot_finish_after_deadline) ... ok
+test_mark_parser_rejects_malformed_extra_records (__main__.Launch.test_mark_parser_rejects_malformed_extra_records) ... ok
+test_noop_rejected (__main__.Launch.test_noop_rejected) ... REJECT: no experimental change: use a different --base-tile with --lut off
+ok
+test_tile_only_benchmark (__main__.Launch.test_tile_only_benchmark) ... prose-1-off
+prose-2-candidate-off
+prose-3-candidate-off
+prose-4-off
+holdout-1-off
+holdout-2-candidate-off
+holdout-3-candidate-off
+holdout-4-off
+ok
+test_tile_only_quality (__main__.Launch.test_tile_only_quality) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.108s
+
+OK
+test_alignment_counterexample (__main__.Gates.test_alignment_counterexample) ... ok
+test_each_format_and_fallback (__main__.Gates.test_each_format_and_fallback) ... ok
+test_lds_records (__main__.Gates.test_lds_records) ... ok
+test_pairwise_return_gate (__main__.Gates.test_pairwise_return_gate) ... ok
+test_r12_exact_route_markers (__main__.Gates.test_r12_exact_route_markers) ... ok
+test_swap_telemetry (__main__.Gates.test_swap_telemetry) ... ok
+test_zero_write_poison_wiring (__main__.Gates.test_zero_write_poison_wiring) ... ok
+test_bad_size (__main__.MockCampaign.test_bad_size) ... ok
+test_duplicate_lds (__main__.MockCampaign.test_duplicate_lds) ... ok
+test_missing_format (__main__.MockCampaign.test_missing_format) ... ok
+test_mixed_fallback (__main__.MockCampaign.test_mixed_fallback) ... ok
+test_valid_mock (__main__.MockCampaign.test_valid_mock) ... FAIL
+test_wrong_arm (__main__.MockCampaign.test_wrong_arm) ... ok
+test_zero_tests (__main__.MockCampaign.test_zero_tests) ... ok
+
+======================================================================
+FAIL: test_valid_mock (__main__.MockCampaign.test_valid_mock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/r15audit-py/tools/ps5/check-r13-audit.py", line 127, in test_valid_mock
+    p=self.run_mock('valid');self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+                             ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 128 != 0 : fatal: not a git repository (or any of the parent directories): .git
+
+
+----------------------------------------------------------------------
+Ran 14 tests in 1.086s
+
+FAILED (failures=1)
+R13 adversarial dispatch mutations rejected: 756
