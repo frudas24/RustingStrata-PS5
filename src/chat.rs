@@ -222,6 +222,13 @@ pub enum Template {
     Flint,
 }
 
+// ReopGo replaces this summary between turns. It must follow the stable system/tool block.
+fn is_conversation_handoff(msg: &Msg) -> bool {
+    msg.role == "system"
+        && msg.content.trim_start().starts_with("<conversation_handoff_context>\n")
+        && msg.content.trim_end().ends_with("</conversation_handoff_context>")
+}
+
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 const JSON_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const JSON_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
@@ -430,6 +437,15 @@ impl Template {
         }
     }
 
+    /// Render the reusable system and tool prefix for serving.
+    pub fn render_cache_system(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> String {
+        let mut end = msgs.iter().take_while(|m| m.role == "system").count();
+        if *self == Self::Xml && msgs.get(1).is_some_and(is_conversation_handoff) {
+            end = end.min(1);
+        }
+        self.render(&msgs[..end], tools, think, preserve, false)
+    }
+
     /// The prompt for `msgs` and `tools` (from `tool_def`). `generate` adds the assistant header the reply follows;
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
     /// every earlier reply, not only of those after the last user turn (Qwen3.6's `preserve_thinking`), so a new user
@@ -444,7 +460,7 @@ impl Template {
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Xml => {
                 let (n_sys, sys) = match msgs {
-                    [a, b, ..] if a.role == "system" && b.role == "system" => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
+                    [a, b, ..] if a.role == "system" && b.role == "system" && !is_conversation_handoff(b) => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
                     [a, ..] if a.role == "system" => (1, a.content.trim().to_string()),
                     _ => (0, String::new()),
                 };
@@ -481,6 +497,9 @@ impl Template {
                             if i > 0 && msgs[i - 1].role != "tool" { s += "<|im_start|>user"; }
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
+                        }
+                        "system" if i == 1 && n_sys == 1 && is_conversation_handoff(m) => {
+                            s += &format!("<|im_start|>system\n{c}<|im_end|>\n");
                         }
                         _ => {}  // later system messages are dropped
                     }
@@ -915,5 +934,43 @@ mod flint_tests {
         let t = "Hel<tool_call>calc<arg_key>x</arg_key><arg_value>2</arg_value></tool_call>";
         assert_eq!(Template::Flint.parse_calls(t, &[]).unwrap(), ("Hel".into(), vec![("calc".into(), r#"{"x":2}"#.into())]));
         assert_eq!(Template::Flint.parse_calls("plain", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod cache_system_tests {
+    use super::*;
+
+    fn message(role: &str, content: &str) -> Msg {
+        Msg {
+            role: role.into(),
+            content: content.into(),
+            reasoning: None,
+            calls: vec![],
+            images: vec![],
+        }
+    }
+
+    #[test]
+    fn qwen_handoff_keeps_system_cache_prefix() {
+        let template = Template::Xml;
+        let tools = [Json::Obj(vec![("name".into(), Json::Str("example".into()))])];
+        let first = [message("system", "Stable instructions"), message("user", "Hola")];
+        let prefix = template.render_cache_system(&first, &tools, true, true);
+        for context in ["First summary", "Updated summary"] {
+            let next = [
+                first[0].clone(),
+                message("system", &format!("<conversation_handoff_context>\n{context}\n</conversation_handoff_context>")),
+                message("user", "Cómo estás"),
+            ];
+            assert_eq!(template.render_cache_system(&next, &tools, true, true), prefix);
+            let rendered = template.render(&next, &tools, true, true, true);
+            assert!(rendered.starts_with(&prefix));
+            assert!(rendered[prefix.len()..].starts_with("<|im_start|>system\n"));
+            assert_eq!(rendered.matches(context).count(), 1);
+        }
+        let ordinary = [first[0].clone(), message("system", "Other instructions"), first[1].clone()];
+        assert!(template.render_cache_system(&ordinary, &tools, true, true)
+            .contains("Stable instructions\nOther instructions"));
     }
 }

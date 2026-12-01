@@ -4355,8 +4355,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let n_hist = req.messages.len() - open.is_some() as usize;
             let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
             // The system and tools block, which compacted or rewritten conversations keep.
-            let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            let system = tpl.render_cache_system(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             let image_input = if images.is_empty() { None } else {
                 let mmproj = e.mmproj_for(&l.path);
