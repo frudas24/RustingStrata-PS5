@@ -1769,14 +1769,24 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
-    fn snapshot_saved(&self) -> anyhow::Result<Option<Parked>> {
-        let n = self.saved_ids.len();
+    /// Copy a valid checkpoint and its KV rows into host memory if it fits.
+    fn snapshot_checkpoint(&self, system: bool) -> anyhow::Result<Option<Parked>> {
+        let (ids, owner) = if system {
+            let Some((_, _, _, ids)) = &self.sys else { return Ok(None) };
+            if self.sys_owner != self.saved_owner || !self.saved_ids.starts_with(ids) {
+                return Ok(None);
+            }
+            (ids, self.sys_owner)
+        } else {
+            (&self.saved_ids, self.saved_owner)
+        };
+        let n = ids.len();
         if n == 0 { return Ok(None) }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
+            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>()
+                + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
         if size > self.cache_ram { return Ok(None) }
@@ -1784,29 +1794,45 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             let g = &q.gpu;
-            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+            let (slot, ple_prev) = if system {
+                let (slot, pos, ple_prev, part_ids) = q.sys.as_ref().context("missing system checkpoint part")?;
+                anyhow::ensure!(*pos == n && part_ids == ids,
+                    "inconsistent system checkpoint part");
+                (slot.clone(), *ple_prev)
+            } else {
+                let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                (slot, q.saved_ple_prev)
+            };
             let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
-            parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
+            parts.push(PartCopy { ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts }))
+        Ok(Some(Parked { ids: ids.clone(), owner, parts }))
     }
 
     fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+        // A longer checkpoint cannot serve a request that rewrites its suffix.
+        self.parked.retain(|old| old.owner != pk.owner || old.ids != pk.ids);
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
 
-    /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
-    /// least recently parked states go when they exceed `cache_ram`.
+    /// Park both the conversation and its stable system checkpoint before their KV is overwritten.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved()? {
+        let mut changed = false;
+        if let Some(pk) = self.snapshot_checkpoint(false)? {
             self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
-                if let Err(e) = self.save_prompt_cache() {
-                    crate::say!("warning: could not save prompt cache: {e:#}");
-                }
+            changed = true;
+        }
+        if self.sys.as_ref().is_some_and(|s| s.3 != self.saved_ids)
+            && let Some(pk) = self.snapshot_checkpoint(true)?
+        {
+            self.insert_parked(pk);
+            changed = true;
+        }
+        if changed && self.prompt_cache_path.is_some() {
+            if let Err(e) = self.save_prompt_cache() {
+                crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
         Ok(())
@@ -1815,7 +1841,7 @@ impl<'a> GpuModel<'a> {
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
     pub(crate) fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
         if self.prompt_cache_path.is_none() { return Ok(()) }
-        if let Some(pk) = self.snapshot_saved()? {
+        if let Some(pk) = self.snapshot_checkpoint(false)? {
             self.insert_parked(pk);
             self.save_prompt_cache()?;
         }

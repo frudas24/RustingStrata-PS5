@@ -215,7 +215,7 @@ impl GpuModel<'_> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.reset_shortlist();
         self.note_short_tokens(tokens);
-        let reused = self.cache_begin(tokens, keep)?;
+        let reused = self.cache_begin(tokens, sys, keep)?;
         if sys > reused {
             self.prefill_with(&tokens[reused..sys], between)?;
             self.stash(&tokens[..sys])?;
@@ -237,7 +237,7 @@ impl GpuModel<'_> {
 
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
-    fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+    fn cache_begin(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
         let (hit, own) = (self.saved_ids.len(), self.owner);
@@ -265,6 +265,10 @@ impl GpuModel<'_> {
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        // Recreate the independent checkpoint when the host cache supplied exactly the system prefix.
+        if best.is_some() && sys == reused {
+            self.stash(&tokens[..sys])?;
+        }
         Ok(reused)
     }
 
@@ -294,7 +298,7 @@ impl GpuModel<'_> {
             self.use_slot(sl);
             self.kv_need(sl, tokens.len())?;
             self.owner = owner;
-            let n = self.cache_begin(tokens, keep)?;
+            let n = self.cache_begin(tokens, sys, keep)?;
             if dense {
                 if sys > n { self.pos = sys; self.stash(&tokens[..sys])?; }
                 if keep > n.max(sys) {
