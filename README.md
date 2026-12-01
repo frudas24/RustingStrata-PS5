@@ -20,6 +20,10 @@ The quality gates confirmed full FP32 logit identity, cross-validated greedy pre
 
 The physical results come from `R15-Final-Report.7z`, notably its R12 benchmark, quality and natural summaries and its residency logs. The [R15-Final procedure](docs/PS5-R15-FINAL-AGENT.md) specifies the commands and acceptance gates. The older R1 results remain in [the original PS5 measurements](docs/PS5.md), and the separate [R11 IQ32 comparison](docs/validation-r12/physical-r11-results.md) records the improvement against its own control. These runs used different controls and workloads.
 
+### Packed Q8 attention at 64K
+
+The serving preset selects R5 at 1,024 threads. In a separate physical A/B/B/A comparison at 65,024 prompt tokens with all experts resident, it raised prefill from **152.5 to 164.85 tok/s (+8.10%)**, saving about 32 seconds. Fixed decode stayed near 63 tok/s and all four full FP32 output dumps matched byte for byte. [Configuration, per-arm results and hashes](docs/PS5-R5-PACKED-Q8-64K.md).
+
 ### Serving and prompt reuse
 
 The Qwen XML template keeps the changing ReopGo conversation handoff outside the stable system and tool block. The backend parks that block's KV and recurrent state within the host cache budget when switching between prompts. Exact token-prefix matching governs reuse.
@@ -50,7 +54,7 @@ Set `MODEL` to the absolute path of `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`. This reci
 MODEL='/absolute/path/to/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf'
 
 STRATA_PS5=1 STRATA_PS5_GTT=1 STRATA_PS5_DIRECT=1 STRATA_PS5_ZERO_COPY=0 \
-STRATA_PS5_SCHED=off STRATA_PS5_GEMV_WG=256 STRATA_PS5_SMALL_GEMM=0 STRATA_PS5_ATTN_WG=0 \
+STRATA_PS5_SCHED=off STRATA_PS5_GEMV_WG=256 STRATA_PS5_SMALL_GEMM=0 STRATA_PS5_ATTN_WG=1024 \
 STRATA_VK_NO_COOP=1 STRATA_PS5_HOST_RESERVE_MB=1536 STRATA_VK_ATTN_BUDGET=16777216 \
 STRATA_PREFILL_PROTECT=0 STRATA_PS5_R11_IQ32=1 STRATA_PS5_R12_IQ_INT_TILE=0 \
 STRATA_PS5_R13_LUT=off STRATA_PS5_R14_DENSE_TILE=0 \
