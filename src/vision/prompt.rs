@@ -28,6 +28,8 @@ pub struct Prompt {
     pub images: Vec<ImageSpan>,
     /// M-RoPE position of the first token after the prompt.
     pub next_position: i32,
+    /// Complete chat history before the generation header, eligible for a serving checkpoint.
+    pub cache_prefix: usize,
 }
 
 /// Expand `<|vision_start|> <|image_pad|> <|vision_end|>` into an image span and text positions.

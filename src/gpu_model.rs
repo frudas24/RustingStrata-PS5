@@ -451,7 +451,16 @@ struct MtpHead {
     use_short: std::cell::Cell<bool>,
 }
 
-/// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
+/// Identity of the multimodal state in the single-slot GPU checkpoint.
+struct ImagePrefix {
+    owner: u64,
+    ids: Vec<u32>,
+    positions: Vec<[i32; 4]>,
+    spans: Vec<crate::vision::prompt::ImageSpan>,
+    embeddings: Vec<Vec<Vec<f32>>>,
+}
+
+/// State parked by `use_slot` when another slot is current.
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64 }
 
@@ -505,6 +514,7 @@ pub struct GpuModel<'a> {
     saved: Vec<(Buf, Buf)>,
     saved_pos: usize,
     /// The tokens behind the saved state when `prefill_cached` saved it (else empty).
+    image_prefix: Option<ImagePrefix>,
     saved_ids: Vec<u32>,
     /// Host copy of the saved state at the end of the system prompt (`stash`): buffers, position, PLE tokens, the
     /// tokens behind it. A request whose history no longer extends the saved one (a rewritten or compacted
@@ -1232,7 +1242,7 @@ impl<'a> GpuModel<'a> {
         let reset_counts_after_prefill = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, ps5_r4, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, image_prefix: None, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, ps5_r4, adapt_every, adapt_swaps, reset_counts_after_prefill, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1241,6 +1251,7 @@ impl<'a> GpuModel<'a> {
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.image_prefix = None;
         self.saved_ids.clear();
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
@@ -1327,20 +1338,39 @@ impl<'a> GpuModel<'a> {
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
     /// through `step_embed` with their M-RoPE positions. `step` then uses the RoPE offset for text past the image.
     pub fn prefill_image(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
-        self.prefill_image_with(p, embs, &mut |_| Ok(()))
+        self.prefill_image_with(p, embs, &mut |_| Ok(())).map(|(logits, _)| logits)
     }
 
     /// `prefill_image` with `between` every 64 tokens (the other slots' decode steps, under `--parallel`); this slot
     /// is made current again after it.
     pub fn prefill_image_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
-        -> anyhow::Result<Vec<f32>> {
+        -> anyhow::Result<(Vec<f32>, usize)> {
         let c = &self.m.cfg;
         ensure!(c.n_embd_ple == 0 && c.idx_top_k == 0, "image input is not supported for this model yet ({} with PLE or QSA layers)", c.arch);
-        self.reset()?;
-        self.rows.clear();
-        self.parked.clear();
-        // The saved and stashed states of a model without recurrent state are positions in the KV just cleared.
-        (self.saved_ids, self.sys) = (vec![], None);
+        ensure!(!p.ids.is_empty() && p.ids.len() <= self.ctx, "image prompt outside context");
+        let keep = p.cache_prefix.min(p.ids.len() - 1);
+        let cacheable = keep > 0 && self.seqs.len() == 1 && self.next.is_none()
+            && self.mtp.is_none() && self.dflash.is_none() && self.ext_draft.is_none()
+            && p.images.iter().all(|span| span.start + span.n_tokens() <= keep)
+            && embs.iter().flatten().map(Vec::len).sum::<usize>() <= (16 << 20) / size_of::<f32>();
+        let reused = self.image_prefix.take().filter(|cached| {
+            cacheable && cached.owner == self.owner && cached.ids.len() == self.saved_pos
+                && p.ids[..keep].starts_with(&cached.ids) && p.positions.starts_with(&cached.positions)
+                && cached.spans == p.images
+                && cached.embeddings.len() == embs.len()
+                && cached.embeddings.iter().zip(embs).all(|(a, b)| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+                    })
+                })
+        }).map_or(0, |cached| cached.ids.len());
+        if reused > 0 {
+            self.restore_state()?;
+        } else {
+            self.reset()?;
+            self.rows.clear();
+            self.parked.clear();
+        }
         let cur = self.cur;
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
@@ -1351,7 +1381,11 @@ impl<'a> GpuModel<'a> {
         let mut rows = p.images.iter().zip(embs).flat_map(|(span, e)| (span.start..).zip(e)).peekable();
         let mut logits = Vec::new();
         // ponytail: one token per forward (decode speed); a batched prefill needs M-RoPE in the prefill kernels.
-        for (i, &id) in p.ids.iter().enumerate() {
+        while rows.next_if(|r| r.0 < reused).is_some() {}
+        for (i, &id) in p.ids.iter().enumerate().skip(reused) {
+            if cacheable && i == keep && reused < keep {
+                self.save_state()?;
+            }
             if i > 0 && i % 64 == 0 { between(self)?; self.use_slot(cur); }
             logits = match rows.next_if(|r| r.0 == i) {
                 Some((_, x)) => self.step_embed(x, p.positions[i])?,
@@ -1359,7 +1393,16 @@ impl<'a> GpuModel<'a> {
             };
         }
         self.rope_offset = p.next_position - self.pos as i32;
-        Ok(logits)
+        if cacheable && keep > 0 {
+            self.image_prefix = Some(ImagePrefix {
+                owner: self.owner,
+                ids: p.ids[..keep].to_vec(),
+                positions: p.positions[..keep].to_vec(),
+                spans: p.images.clone(),
+                embeddings: embs.to_vec(),
+            });
+        }
+        Ok((logits, reused))
     }
 
     /// `step` for an image token: `x` is its embedding (a projector row), `pos` its M-RoPE positions [t, y, x, z].
@@ -1708,6 +1751,7 @@ impl<'a> GpuModel<'a> {
 
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
+        self.image_prefix = None;
         self.dflash_commit_ctx()?;
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }

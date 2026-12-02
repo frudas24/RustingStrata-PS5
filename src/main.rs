@@ -301,10 +301,10 @@ impl Runner<'_> {
         Ok((ids, logits, reused))
     }
     /// Feed a prompt that contains image embeddings as a fresh sequence.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<(Vec<f32>, usize)> {
         match self {
-            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); vision::feed_prompt(m, st, p, embs) }
-            Runner::Gpu(g) => g.prefill_image(p, embs),
+            Runner::Cpu(m, st) => { *st = State::new(&m.cfg); vision::feed_prompt(m, st, p, embs).map(|logits| (logits, 0)) }
+            Runner::Gpu(g) => g.prefill_image_with(p, embs, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }
@@ -709,6 +709,34 @@ fn vram_margins(spec: &[String], devices: &[usize]) -> anyhow::Result<Vec<usize>
 struct ImageInput {
     grids: Vec<(usize, usize)>,
     embeddings: Vec<Vec<Vec<f32>>>,
+}
+
+struct CachedImages {
+    projector: PathBuf,
+    revision: (u64, std::time::SystemTime),
+    images: Vec<String>,
+    input: std::sync::Arc<ImageInput>,
+}
+
+impl Serving {
+    fn encode_images(&self, projector: &Path, images: &[String]) -> anyhow::Result<std::sync::Arc<ImageInput>> {
+        let cacheable = images.iter().all(|src| src.starts_with("data:"))
+            && images.iter().map(String::len).sum::<usize>() <= 8 << 20;
+        if !cacheable { return Ok(std::sync::Arc::new(load_images(projector, images)?)); }
+        let metadata = projector.metadata()?;
+        let revision = (metadata.len(), metadata.modified()?);
+        let mut cache = self.image_cache.lock().unwrap();
+        if let Some(hit) = cache.as_ref().filter(|hit| {
+            hit.projector == projector && hit.revision == revision && hit.images == images
+        }) {
+            return Ok(hit.input.clone());
+        }
+        let input = std::sync::Arc::new(load_images(projector, images)?);
+        if input.embeddings.iter().flatten().map(Vec::len).sum::<usize>() <= (16 << 20) / size_of::<f32>() {
+            *cache = Some(CachedImages { projector: projector.to_path_buf(), revision, images: images.to_vec(), input: input.clone() });
+        }
+        Ok(input)
+    }
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -1535,7 +1563,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings)?, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
@@ -2020,7 +2048,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings)?;
+                        let logits = r.chat_image(&p, &input.embeddings)?.0;
                         (ids, logits)
                     }
                     None => {
@@ -2272,7 +2300,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 });
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
-                dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs), asleep: Default::default(), parked: Default::default(), alias: host.alias };
+                dl: Default::default(), image_cache: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs), asleep: Default::default(), parked: Default::default(), alias: host.alias };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(|p| (p, None));
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
@@ -3483,6 +3511,7 @@ struct Serving {
     /// The Hugging Face download running on its own thread, or the last one.
     dl: std::sync::Arc<std::sync::Mutex<hf::Progress>>,
     stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
+    image_cache: std::sync::Mutex<Option<CachedImages>>,
     /// Load options of the last /api/load (`Engine::with`), applied before the next model loads.
     opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload`: the model is freed after this long without a chat request.
@@ -3628,9 +3657,9 @@ impl Client {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<Vec<f32>> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>]) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs) = (p.clone(), embs.to_vec());
-        Ok(self.submit(|owner, gone, back| Job::Image { p, embs, owner, gone, back })?.0)
+        self.submit(|owner, gone, back| Job::Image { p, embs, owner, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -3868,7 +3897,7 @@ impl Serving {
                                 (sl, Job::Image { p, embs, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, &mut between).map(|l| (l, 0))]
+                                    vec![g.prefill_image_with(p, embs, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -4281,7 +4310,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let n = if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                         let mmproj = e.mmproj_for(&l.path);
                         let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                        let input = load_images(mmproj, &images)?;
+                        let input = s.encode_images(mmproj, &images)?;
                         build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
                     };
                     send(&mut w, "200 OK", json!({"input_tokens": n}))
@@ -4360,10 +4389,21 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let image_input = if images.is_empty() { None } else {
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                Some(load_images(mmproj, &images)?)
+                Some(s.encode_images(mmproj, &images)?)
             };
+            let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
             let vision_prompt = match &image_input {
-                Some(input) => Some(build_image_prompt(tok, input, &images, &prompt)?),
+                Some(input) => {
+                    let mut expanded = build_image_prompt(tok, input, &images, &prompt)?;
+                    if let Ok(prefix) = build_image_prompt(tok, input, &images, &history)
+                        && prefix.images == expanded.images
+                        && expanded.ids.starts_with(&prefix.ids)
+                        && expanded.positions.starts_with(&prefix.positions)
+                    {
+                        expanded.cache_prefix = prefix.ids.len();
+                    }
+                    Some(expanded)
+                }
                 None => None,
             };
             let ids = match &vision_prompt { Some(p) => p.ids.clone(), None => tok.encode(&prompt)? };
@@ -4429,8 +4469,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
-                    Some(p) => (p.ids.clone(), r.chat_image(p, &image_input.as_ref().unwrap().embeddings)?, 0),
-                    None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system)?,
+                    Some(p) => {
+                        let (logits, reused) = r.chat_image(p, &image_input.as_ref().unwrap().embeddings)?;
+                        (p.ids.clone(), logits, reused)
+                    },
+                    None => r.chat(tok, &prompt, &history, &system)?,
                 }))?;
                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
