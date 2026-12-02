@@ -66,6 +66,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_ps5_512", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_512.spv"))),
     #[cfg(feature = "ps5-r2")]
     ("attn_prefill_ps5_1024", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_1024.spv"))),
+    #[cfg(feature = "ps5-r2")]
+    ("attn_prefill_ps5_select", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_select.spv"))),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
@@ -2286,6 +2288,13 @@ impl Backend for Vk {
                 "selective prefill requires a 512..65536 recent window and ordinary global attention");
             (recent, 512u32)
         } else { (win, 0) };
+        static OLD_PAGES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let old_pages = *OLD_PAGES.get_or_init(|| std::env::var("STRATA_PS5_EXPERIMENT_ATTN_OLD_PAGES").ok()
+            .map(|v| v.parse().unwrap_or(0)));
+        if let Some(pages) = old_pages {
+            ensure!(recent.is_some() && (1..=256).contains(&pages) && pos.saturating_add(t) <= 65536,
+                "historical page selection requires selective prefill, 1..256 old pages and context up to 64K");
+        }
         let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
@@ -2303,14 +2312,15 @@ impl Backend for Vk {
                     // hper heads, bq queries each; separate head groups when GQA exceeds the task count.
                     let g = nh / nkv;
                     let (kernel, tasks) = self.0.r5.kernel();
+                    let kernel = if old_pages.is_some() { "attn_prefill_ps5_select" } else { kernel };
                     let hper = g.min(tasks);
                     let bq = tasks / hper;
                     let hgroups = g.div_ceil(hper);
                     if self.0.r5.wg != 0 && !self.0.r5_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         eprintln!("PS5 R5 attention dispatch: {kernel}");
                     }
-                    let spec = [0, hd as u32, prefix];
-                    let spec = if prefix == 0 { &spec[..2] } else { &spec[..] };
+                    let spec = [0, hd as u32, prefix, old_pages.unwrap_or(0)];
+                    let spec = &spec[..if old_pages.is_some() { 4 } else if prefix != 0 { 3 } else { 2 }];
                     return self.run(kernel, spec, [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);

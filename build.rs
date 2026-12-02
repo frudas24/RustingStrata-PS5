@@ -14,6 +14,7 @@ fn main() {
         ("attn_prefill_ps5_256", "attn_prefill_ps5.comp", &["-DSTRATA_R5_WG=256"][..]),
         ("attn_prefill_ps5_512", "attn_prefill_ps5.comp", &["-DSTRATA_R5_WG=512"][..]),
         ("attn_prefill_ps5_1024", "attn_prefill_ps5.comp", &["-DSTRATA_R5_WG=1024"][..]),
+        ("attn_prefill_ps5_select", "attn_prefill_ps5.comp", &["-DSTRATA_R5_WG=1024", "-DSTRATA_ATTN_SELECT=1"][..]),
         ("gemv_q_ps5_64", "gemv_q.comp", & ["-DSTRATA_GEMV_WG=64"][..]),
         ("gemv_q_ps5_128", "gemv_q.comp", &["-DSTRATA_GEMV_WG=128"][..]),
         ("moe_gemv_q_audit", "moe_gemv_q.comp", &[][..]),
