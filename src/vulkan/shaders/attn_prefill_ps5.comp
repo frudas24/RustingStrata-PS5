@@ -6,6 +6,7 @@
 layout(local_size_x = STRATA_R5_WG) in;
 #include "common.glsl"
 layout(constant_id = 1) const uint HD = 128;  // 64, 128 or 256 (host spec constant)
+layout(constant_id = 2) const uint KEEP_PREFIX = 0;
 const uint PER = HD / 32;                     // dimensions per lane
 const uint ELEMS = uint(STRATA_R5_WG) * 8u;
 const uint BK = ELEMS / HD; // 8–128 keys depending on tile and head width
@@ -34,7 +35,9 @@ void main() {
     // A whole tile strictly before the earliest live query window cannot contribute.
     uint earliest = pos0 + p.q_off + q0;
     uint start = p.win > 0 && earliest >= uint(p.win) ? earliest - uint(p.win) + 1u : 0u;
-    for (uint k0 = (start / BK) * BK; k0 <= last_max; k0 += BK) {
+    uint local_start = (start / BK) * BK;
+    for (uint k0 = KEEP_PREFIX == 0u ? local_start : 0u; k0 <= last_max; k0 += BK) {
+        if (k0 >= KEEP_PREFIX && k0 < local_start) k0 = local_start;
         barrier();
         // All threads load the tile (inactive tasks too, they still reach the barrier). Rows past the last key are
         // zeroed; no task reads them, since every task masks k > last_q below.
@@ -64,7 +67,7 @@ void main() {
         barrier();
         if (live) for (uint r = 0; r < BK; r++) {
             uint k = k0 + r;
-            if (k > last_q || (p.win > 0 && last_q >= uint(p.win) && k <= last_q - uint(p.win)) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
+            if (k > last_q || (k >= KEEP_PREFIX && p.win > 0 && last_q >= uint(p.win) && k <= last_q - uint(p.win)) || (uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k))) continue;
             float s = 0.0;
             [[unroll]] for (uint j = 0; j < PER; j++) s += qv[j] * float(sk[r * HD + lane + 32 * j]);
             s = W64 ? warp_sum(s) : subgroupAdd(s);

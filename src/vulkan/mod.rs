@@ -2275,6 +2275,17 @@ impl Backend for Vk {
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;
+        // Experimental prefix plus recent window. Decode keeps the full KV and original routing.
+        static SELECTIVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let recent = *SELECTIVE.get_or_init(|| std::env::var("STRATA_PS5_EXPERIMENT_ATTN_RECENT").ok()
+            .map(|v| v.parse().unwrap_or(0)));
+        let (win, prefix) = if let Some(recent) = recent {
+            ensure!(self.0.r5.wg == 1024 && self.0.kv_k_mode == 1 && self.0.kv_v_mode == 1,
+                "selective prefill requires PS5 R5-1024 and Q8 K/V");
+            ensure!((512..=65536).contains(&recent) && win == 0 && qm == 0 && sink == 0,
+                "selective prefill requires a 512..65536 recent window and ordinary global attention");
+            (recent, 512u32)
+        } else { (win, 0) };
         let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
@@ -2298,7 +2309,9 @@ impl Backend for Vk {
                     if self.0.r5.wg != 0 && !self.0.r5_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         eprintln!("PS5 R5 attention dispatch: {kernel}");
                     }
-                    return self.run(kernel, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    let spec = [0, hd as u32, prefix];
+                    let spec = if prefix == 0 { &spec[..2] } else { &spec[..] };
+                    return self.run(kernel, spec, [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
