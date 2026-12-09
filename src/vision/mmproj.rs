@@ -120,8 +120,16 @@ impl ClipConfig {
             ProjectorKind::Inkling2V => (1, 4096),
             _ => (8, 4096),
         };
-        let image_min_pixels = opt_u("clip.vision.image_min_pixels").unwrap_or(min_tok * patch_area);
-        let image_max_pixels = opt_u("clip.vision.image_max_pixels").unwrap_or(max_tok * patch_area);
+        // STRATA_IMAGE_MIN_TOKENS / STRATA_IMAGE_MAX_TOKENS set the image token budget, over the file's own limits.
+        let env_tok = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0);
+        let image_min_pixels = match env_tok("STRATA_IMAGE_MIN_TOKENS") {
+            Some(t) => t * patch_area,
+            None => opt_u("clip.vision.image_min_pixels").unwrap_or(min_tok * patch_area),
+        };
+        let image_max_pixels = match env_tok("STRATA_IMAGE_MAX_TOKENS") {
+            Some(t) => (t * patch_area).max(image_min_pixels),
+            None => opt_u("clip.vision.image_max_pixels").unwrap_or(max_tok * patch_area),
+        };
         let deepstack = match g.get("clip.vision.is_deepstack_layers") {
             Ok(v) => v.as_arr().context("clip.vision.is_deepstack_layers")?.iter().map(|x| matches!(x, Value::Bool(true))).collect(),
             Err(_) => vec![],
@@ -174,12 +182,19 @@ pub struct ClipModel {
 }
 
 impl ClipModel {
-    pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
-        let g = Gguf::open(path)?;
+    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open(path)?, path) }
+
+    /// `open` of an opened file; `find_sibling` gives it `Gguf::head`, which asks what the file is without reading it.
+    fn of(g: Gguf, path: &Path) -> anyhow::Result<ClipModel> {
+        // A model GGUF with the vision tower embedded (clip.vision.* keys and v.* tensors next to the text
+        // model's) opens as its own projector; a separate file must say it is one.
+        if !has_embedded_vision(&g) {
+            let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
+            anyhow::ensure!(arch == "clip", "{}: not a CLIP projector (architecture {arch})", path.display());
+            anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
+                "{}: general.type is not mmproj", path.display());
+        }
         let cfg = ClipConfig::from_gguf(&g)?;
-        anyhow::ensure!(cfg.arch == "clip", "{}: not a CLIP projector (architecture {})", path.display(), cfg.arch);
-        anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
-            "{}: general.type is not mmproj", path.display());
         Ok(ClipModel { g, cfg })
     }
 
@@ -226,10 +241,22 @@ pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
         .collect();
     found.sort();
-    found.into_iter().find(|p| match ClipModel::open(p) {
+    found.into_iter().find(|p| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
         Ok(_) => true,
         Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
     })
+}
+
+/// A text model GGUF that also carries a vision tower: `clip.vision.*` metadata under a non-clip architecture.
+fn has_embedded_vision(g: &Gguf) -> bool {
+    g.meta.get("general.architecture").and_then(Value::as_str).is_some_and(|a| a != "clip")
+        && g.meta.contains_key("clip.vision.embedding_length")
+}
+
+/// `model` itself when it embeds a vision tower (see `has_embedded_vision`), so no `--mmproj` is needed.
+pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
+    let g = Gguf::head(model).ok()?;
+    has_embedded_vision(&g).then(|| model.to_path_buf())
 }
 
 /// Validate that the projector's output width matches the text model's embedding width.

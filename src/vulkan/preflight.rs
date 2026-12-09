@@ -35,20 +35,18 @@ impl Vk {
             if verbose { crate::say!("vulkan: preflight {name} {spec:?}: {bytes} bytes"); }
             if bytes > worst.0 { worst = (bytes, name, spec); }
         }
-        crate::say!("vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
-            ({}) of {} allowed, {:.1} ms", worst.0, worst.1, self.0.smem_limit, t0.elapsed().as_secs_f64() * 1e3);
+        if verbose || crate::term::verbose() { crate::say!("vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
+            ({}) of {} allowed, {:.1} ms", worst.0, worst.1, self.0.smem_limit, t0.elapsed().as_secs_f64() * 1e3); }
         if !verbose {
             let mut st = self.0.st();
             for &ty in types {
                 let ws = self.wspec(ty);
                 if !ty.float_x() {
                     for nt in [1u32, 3, 5, 9, 17] {
-                        let (kernel, _) = self.0.r2.gemv(nt as usize, false);
-                        let _ = self.0.pipeline(&mut st, kernel, &[&ws[..], &[nt]].concat());
+                        let _ = self.0.pipeline(&mut st, "gemv_q", &[&ws[..], &[nt]].concat());
                     }
                     for nm in [1u32, 4, 8, 17] {
                         let _ = self.0.pipeline(&mut st, "moe_gemv_q", &[&ws[..], &[nm]].concat());
-                        if nm == 1 { let (kernel, _) = self.0.r2.gemv(1, true); let _ = self.0.pipeline(&mut st, kernel, &[&ws[..], &[nm]].concat()); }
                     }
                     let _ = self.0.pipeline(&mut st, "moe_down_combine", &ws);
                 } else {
@@ -91,17 +89,18 @@ impl Vk {
             let float = ty.float_x();
             let mut push = |name: &'static str, spec: Vec<u32>| pairs.push((name, spec));
             // gemm_raw: `f = !mmq(ty) || cols % 128 != 0`; the float kernel takes every type, the int8 one the rest.
-            if self.0.ps5 || float || !crate::cuda::Gpu::mmq(ty) {
+            // Without int8 cooperative matrices or hardware int8 dot products every type takes the float kernel.
+            let no_i8 = self.0.coop_i8 == 0 && !self.0.dp4;
+            if float || !crate::cuda::Gpu::mmq(ty) || no_i8 {
                 if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
-                else { push("gemm_f_dp", ws.clone()); if self.r11_iq32(ty) { push(self.r13_gemm_kernel(ty, "gemm_f_dp_ps5_iq32"), ws.clone()); } }
+                else { push("gemm_f_dp", ws.clone()); }
             }
             if !float {
-                if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); push("gemmi_s2", ws.clone()); }
-                else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); push("gemmi_s2_16", ws.clone()); }
-                else { push("gemmi_dp", ws.clone()); push(self.r13_gemm_kernel(ty, "gemmi_dp"), ws.clone()); match self.r12_iq_tile(ty) { 32 => push(self.r13_gemm_kernel(ty, "gemmi_dp_ps5_iq32"), ws.clone()), 64 => push(self.r13_gemm_kernel(ty, "gemmi_dp_ps5_iq64"), ws.clone()), _ => {} } if self.0.r2.small || self.0.r2.dense_r14(ty, 0, 0, 1) == 32 { push("gemmi_dp_ps5_32", ws.clone()); } if self.0.r2.dense64 || self.0.r2.dense_r14(ty, 0, 0, 1) == 64 { push("gemmi_dp_ps5_64", ws.clone()); } }
-                for nt in 1..=crate::cpu_worker::TMAX as u32 { let (kernel, _) = self.0.r2.gemv(nt as usize, false); push(kernel, [&ws[..], &[nt]].concat()); }
+                if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }
+                else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
+                else if !no_i8 { push("gemmi_dp", ws.clone()); }
+                for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
                 for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
-                let (kernel, _) = self.0.r2.gemv(1, true); push(kernel, [&ws[..], &[1]].concat());
                 push("dequant", ws.clone());
             } else {
                 for nt in 1..=4 { for wpb in [1u32, 8] { push("gemv_f", [&ws[..], &[nt, 32 * wpb]].concat()); } }

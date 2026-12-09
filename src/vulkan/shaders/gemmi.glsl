@@ -16,9 +16,6 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // The IQ tables are read from the buffer, not a spec-constant-sized shared array: with KS = 16 that array makes the
 // pipeline ask for 49168 bytes, 16 over the 48 KB of a 3060 or V100 (V100 first chunked prefill: Xid 13 L1_CONFIG_TOO_SMALL).
-#ifdef STRATA_R13_LUT
-#define SHARED_TABLES
-#endif
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
@@ -33,7 +30,7 @@ layout(push_constant) uniform P { U64 tiles; uint64_t wd; U32 x; I32 xrow; F32 y
 // SM 1 (gemmi_s): only the tiles of at most 32 positions, as gemm_fs; X holds XM positions. SM 2 (gemmi_s2, batched
 // decode): 64 positions, each subgroup 16 positions by 32 rows, so a 64-row batch decodes each weight once.
 const uint BM = 128, XM = SM == 1 ? 32 : SM == 2 ? 64 : BM;
-const uint KS = T == 42 || T == 34 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
+const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
 // Rows in words. On NVIDIA (COOP_K 32), KS = 16 pads each 16 weights with 16 zeros (PW = 36).
 // On RDNA 3/3.5 (COOP_K 16), 16x16x16 coopmat consumes KS = 16 directly without padding (PW = 20).
 const uint PX = 20, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
@@ -96,13 +93,6 @@ void main() {
     } else {
         wt = U8(p.wd); m0 = gl_WorkGroupID.y * XM; cnt = min(XM, p.nd - m0);
     }
-#ifdef STRATA_R12_ROUTED
-    // z partitions positions, NOT K. A uniform early return precedes all barriers.
-    // Host submits the original 128-position tile list; no routing or weight changes.
-    uint base = gl_WorkGroupID.z * XM;
-    if (uint64_t(p.tiles) == 0 || base >= cnt) return;
-    m0 += base; cnt = min(XM, cnt - base);
-#endif
 #if COOP
     if (uint64_t(p.tiles) != 0 && (cnt <= 32) != (SM != 0)) return;
 #endif
@@ -141,7 +131,7 @@ void main() {
     bool wok = n0 + wr < p.rows;
     // Split K (gemmi_s in batched decode, z = segment): this workgroup sums K steps k0 .. k1 into its own y slice.
     // Only SM: the same code in gemmi cost a third of its prefill speed.
-#if SM && !defined(STRATA_R12_ROUTED)
+#if SM
     uint nkl = (p.nk + gl_NumWorkGroups.z - 1) / gl_NumWorkGroups.z, k0 = gl_WorkGroupID.z * nkl, k1 = min(p.nk, k0 + nkl), kz = gl_WorkGroupID.z;
 #else
     const uint k0 = 0, kz = 0;
@@ -194,9 +184,6 @@ void main() {
                         if (MIN) sa[mt][e] = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
                     }
                 [[unroll]] for (uint nt = 0; nt < 2; nt++)
-#ifdef STRATA_PS5_SMALL
-                    if (!sm || nt == 0)
-#endif
                     [[unroll]] for (uint e = 0; e < 4; e++) {
                         uint n = bn + 16 * nt + 2 * t + (e & 1) + 8 * (e >> 1);
                         db[nt][e] = wsc[xb][n][h * KS / 16];

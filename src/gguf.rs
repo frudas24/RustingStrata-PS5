@@ -3,9 +3,12 @@
 use anyhow::{Context, bail};
 use memmap2::Mmap;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::quant::GgmlType;
+
+/// The n-gram table tensor, shared by the split-shard fallback and `add_ple`.
+const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -33,19 +36,65 @@ impl Value {
 #[derive(Clone, Debug)]
 pub struct TensorInfo { pub name: String, pub dims: Vec<u64>, pub ty: u32, pub offset: u64, /** Shard index. */ pub file: usize }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeOptions {
+    pub arena: bool,
+    pub pin: bool,
+    pub prefill_cpu: bool,
+    pub cpu_frac: Option<f64>,
+    pub host_share: i32,
+    pub no_fused: bool,
+}
+
 pub struct Gguf {
+    pub moe: MoeOptions,
     pub meta: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, TensorInfo>,
     /// Each shard's map and data offset (one entry unless the model is split).
-    files: Vec<(std::sync::Arc<Map>, usize)>,
+    files: Vec<(Map, usize)>,
+    /// Optional background sequential reader for `STRATA_PRELOAD_PLE=1`, cancelled non-blockingly on drop.
+    ple_preload: Option<PlePreload>,
+}
+
+/// Cancellable background sequential page-cache reader for a separate PLE shard (`STRATA_PRELOAD_PLE=1`).
+/// Dropping signals cancellation without blocking on an in-flight `read()` (matching `weights::preload`).
+struct PlePreload {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    th: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PlePreload {
+    #[cfg(test)]
+    fn join(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(th) = self.th.take() {
+            let _ = th.join();
+        }
+    }
+}
+
+impl Drop for PlePreload {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
 /// opened only to read its metadata, or the model before a switch, does not make the next one look too large for RAM.
-pub(crate) struct Map(pub(crate) Mmap);
+/// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
+struct Map(Bytes, PathBuf, bool);
+
+/// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`).
+enum Bytes { File(Mmap), Anon(memmap2::MmapMut) }
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { match self { Bytes::File(m) => m, Bytes::Anon(m) => m } }
+}
 
 impl Drop for Map {
-    fn drop(&mut self) { crate::weights::unmapped(self.0.len()); }
+    fn drop(&mut self) { if self.2 { crate::weights::unmapped(self.0.len()); } }
 }
 
 struct Cur<'a> { b: &'a [u8], p: usize }
@@ -63,9 +112,7 @@ impl<'a> Cur<'a> {
         let n = usize::try_from(self.u64()?).context("GGUF string length out of range")?;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
-    fn val(&mut self, t: u32) -> anyhow::Result<Value> { self.val_depth(t, 0) }
-    fn val_depth(&mut self, t: u32, depth: usize) -> anyhow::Result<Value> {
-        anyhow::ensure!(depth <= 32, "GGUF metadata nesting exceeds 32");
+    fn val(&mut self, t: u32) -> anyhow::Result<Value> {
         Ok(match t {
             0 => Value::U8(self.take(1)?[0]),
             1 => Value::I8(self.take(1)?[0] as i8),
@@ -78,10 +125,9 @@ impl<'a> Cur<'a> {
             8 => Value::Str(self.str()?),
             9 => {
                 let (et, n) = (self.u32()?, usize::try_from(self.u64()?).context("GGUF array length out of range")?);
-                anyhow::ensure!(et <= 12, "unknown GGUF array element type {et}");
                 if n > self.b.len().saturating_sub(self.p) { bail!("GGUF array length exceeds remaining data"); }
                 let mut a = Vec::with_capacity(n.min(1024));
-                for _ in 0..n { a.push(self.val_depth(et, depth + 1)?); }
+                for _ in 0..n { a.push(self.val(et)?); }
                 Value::Arr(a)
             }
             10 => Value::U64(self.u64()?),
@@ -96,35 +142,210 @@ impl Gguf {
     /// Open a GGUF; for a split model (`split.count` > 1), pass the `-00001-of-0000N` shard and the others are
     /// opened from the same directory.
     pub fn open(path: &Path) -> anyhow::Result<Gguf> {
-        let mut g = Self::open_one(path, 0, true)?;
+        Self::open_with_moe_options(path, MoeOptions::default())
+    }
+
+    pub fn open_with_moe_options(path: &Path, moe: MoeOptions) -> anyhow::Result<Gguf> {
+        Self::open_with_ple(path, moe, std::env::var_os("STRATA_PLE").map(PathBuf::from))
+    }
+
+    /// `open_with_moe_options` with the `--ple` file given by the caller, not read from `STRATA_PLE`.
+    pub fn open_with_ple(path: &Path, moe: MoeOptions, ple: Option<PathBuf>) -> anyhow::Result<Gguf> {
+        let mut g = Self::open_one(path, 0, true, moe)?;
+        let mut ple = ple;
         let n = g.meta.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if n > 1 {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let tag = format!("-00001-of-{n:05}.gguf");
             let stem = name.strip_suffix(&tag).with_context(|| format!("{}: split model; open its first shard (*{tag})", path.display()))?;
             for i in 1..n {
-                let mut s = Self::open_one(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)), i, true)?;
+                let mut p = path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1));
+                let missing = !p.exists();
+                // If `--ple` is given and this sibling shard holds only the n-gram table (and no later shard is
+                // missing), load the table straight from `--ple` without mapping or preloading the sibling copy.
+                let replace_ple_shard = !missing && ple.is_some()
+                    && (i + 1..n).all(|j| path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", j + 1)).exists())
+                    && Self::head(&p).is_ok_and(|h| Self::is_ple_only(&h.tensors));
+                // A missing shard and `--ple`: the file is that shard kept in another folder (unsloth's Qwen4 has the
+                // n-gram table alone in the last one), or another file with the table, and then the shard is skipped.
+                // One `--ple` file stands in for one shard; a second missing shard fails in `open_one` below.
+                let from_ple = (missing || replace_ple_shard) && ple.is_some();
+                if from_ple { p = ple.take().unwrap(); }
+                let mut s = if replace_ple_shard {
+                    Self::open_one(&p, g.files.len(), false, MoeOptions::default())
+                } else {
+                    Self::open_one(&p, g.files.len(), true, moe)
+                }.with_context(|| format!("shard {} of {n} (pass a shard that is in another folder with --ple)", i + 1))?;
+                if replace_ple_shard {
+                    g.take_ple(s, &p)?;
+                    continue;
+                }
+                let no = s.meta.get("split.no").and_then(Value::as_u64);
+                if from_ple && no != Some(i as u64) && s.tensors.contains_key(PLE_TENSOR) {
+                    crate::say!("shard {} of {n} is missing, skipped", i + 1);
+                    g.take_ple(s, &p)?;
+                    continue;
+                }
+                anyhow::ensure!(no.is_none_or(|k| k as usize == i), "{}: not shard {} of {n}", p.display(), i + 1);
+                if from_ple && Self::is_ple_only(&s.tensors) {
+                    crate::say!("n-gram table: {PLE_TENSOR} from {}", p.display());
+                }
                 g.files.append(&mut s.files);
                 for (k, t) in std::mem::take(&mut s.tensors) { anyhow::ensure!(g.tensors.insert(k.clone(), t).is_none(), "tensor {k} in two shards"); }
             }
         }
+        g.add_ple(path, ple)?;
+        if let Some(t) = g.tensors.get(PLE_TENSOR) {
+            let (m, _) = &g.files[t.file];
+            if !m.2 && matches!(m.0, Bytes::File(_)) {
+                g.ple_preload = preload_ple_page_cache(&m.1, m.0.len());
+            }
+        }
+        // What a prompt streams, pinned so memory pressure cannot reclaim it. After `add_ple`, but the n-gram table,
+        // dense weights and any aux file's tensors are filtered out by name, so only the main file's experts lock.
+        // Only here: `arch` and `add_ple`'s probes open with read=false and never reach this.
+        // Not when the model exceeds RAM: locked pages could not be reclaimed, and `weights::cold` relies on that.
+        if crate::weights::mlock_experts_asked() && !crate::weights::mlock_experts_on() {
+            crate::say!("expert pages: not locked, STRATA_MLOCK_EXPERTS works on Linux only");
+        } else if crate::weights::mlock_experts_on() {
+            if crate::weights::fits_ram() { g.mlock_experts(); }
+            else { crate::say!("expert pages: not locked, the model does not fit in RAM (STRATA_MLOCK_EXPERTS)"); }
+        }
         // The reads are queued by `weights::preload`, one call per file. Said here because nothing else shows it: the
         // pages are not mapped into the process, so its resident size does not grow.
         #[cfg(target_os = "linux")]
-        if crate::weights::fits_ram() && !crate::weights::net_fs(path) {
-            crate::say!("page cache: reading {} MB of {} in the background (it shows as buff/cache, not as used memory)",
-                g.files.iter().map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
+        if crate::weights::fits_ram() && !crate::weights::net_fs(path) && {
+            // A command can open the file twice (once to look at the architecture): say it once per file.
+            static SAID: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+            SAID.lock().unwrap_or_else(|e| e.into_inner()).replace(path.to_path_buf()).as_deref() != Some(path)
+        } {
+            crate::say!("reading {} MB of {} into the page cache in the background",
+                g.files.iter().filter(|(m, _)| m.2).map(|(m, _)| m.0.len()).sum::<usize>() >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"));
         }
         Ok(g)
+    }
+
+    /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
+    /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
+    /// llama.cpp's `--ple` and Strata load it (issue #127).
+    fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
+        let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
+        // Not a file that was already taken as a shard.
+        let given = ple.filter(|p| !self.files.iter().any(|(m, _)| &m.1 == p));
+        if !self.meta.contains_key(&format!("{arch}.ple.heads_per_ngram")) || (self.tensors.contains_key(PLE_TENSOR) && given.is_none()) { return Ok(()) }
+        let file = match given {
+            Some(p) => p,
+            None => {
+                let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+                    .filter(|p| p.file_name() != path.file_name() && p.extension().is_some_and(|e| e == "gguf")
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("ple"))
+                        && Self::open_one(p, 0, false, MoeOptions::default()).is_ok_and(|g| g.tensors.contains_key(PLE_TENSOR)))
+                    .collect();
+                found.sort();
+                match found.len() {
+                    0 => bail!("{}: this file has no n-gram table ({PLE_TENSOR}); put its GGUF (a name with PLE in it) next to the model or pass it with --ple", path.display()),
+                    1 => found.pop().unwrap(),
+                    _ => bail!("{}: several n-gram table files next to the model ({}); choose one with --ple", path.display(),
+                        found.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(", ")),
+                }
+            }
+        };
+        let s = Self::open_one(&file, self.files.len(), false, MoeOptions::default())?;
+        self.take_ple(s, &file)
+    }
+
+    /// Whether a file holds only the n-gram table (`per_layer_token_embd.weight`).
+    fn is_ple_only(tensors: &BTreeMap<String, TensorInfo>) -> bool {
+        !tensors.is_empty() && tensors.keys().all(|n| n == PLE_TENSOR)
+    }
+
+    /// Takes the n-gram table, and only it, from the opened `file`.
+    fn take_ple(&mut self, mut s: Gguf, file: &Path) -> anyhow::Result<()> {
+        let t = s.tensors.remove(PLE_TENSOR).with_context(|| format!("{}: no tensor {PLE_TENSOR}", file.display()))?;
+        crate::say!("n-gram table: {PLE_TENSOR} from {}", file.display());
+        // The file supplies only sparsely read n-gram rows, so it must not count toward mapped RAM even when it was
+        // cut from a multi-tensor GGUF.
+        for (m, _) in &mut s.files {
+            if m.2 {
+                crate::weights::unmapped(m.0.len());
+                m.2 = false;
+            }
+        }
+        self.files.append(&mut s.files);
+        self.tensors.insert(PLE_TENSOR.into(), t);
+        Ok(())
+    }
+
+    /// The file a tensor's data is in and the offset of the data in it.
+    pub fn file_of(&self, t: &TensorInfo) -> (&Path, u64) {
+        let (m, o) = &self.files[t.file];
+        (&m.1, (*o as u64) + t.offset)
+    }
+
+    /// The mapped byte ranges of the routed-expert tensors: (file index, byte offset, length), page-aligned outward.
+    /// `STRATA_MLOCK_EXPERTS` locks these (they are what a prompt streams; the rest of the file — dense weights, the
+    /// n-gram table — reads through the page cache). Ranges are merged before they are returned, so overlapping or
+    /// adjacent expert tensors share one range and every byte is locked once.
+    pub fn expert_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut rs = Vec::new();
+        for t in self.tensors.values() {
+            if !is_expert(&t.name) { continue; }
+            let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };
+            let n = ty.row_bytes(t.dims.first().copied().unwrap_or(0)) * t.dims.iter().skip(1).product::<u64>() as usize;
+            if n == 0 { continue; }
+            let (m, data_offset) = &self.files[t.file];
+            let (start, end) = page_range(m.0.as_ptr() as usize + data_offset + t.offset as usize, n);
+            rs.push((t.file, start, end - start));
+        }
+        merge_ranges(rs)
+    }
+
+    /// Locks the expert tensors' mapped pages (`mlock`), so memory pressure cannot reclaim them while a prompt streams
+    /// them. Returns the bytes locked, or 0 when nothing was locked or a range failed, and then the ranges locked
+    /// before it are released again; the locks last until the process exits. Best effort: a failure says a warning
+    /// and returns, it does not abort the model load.
+    pub fn mlock_experts(&self) -> usize {
+        let ranges = self.expert_ranges();
+        let mut locked = 0usize;
+        for (i, &(file, start, len)) in ranges.iter().enumerate() {
+            if crate::weights::mlock(start, len) != 0 {
+                crate::say!("warning: expert pages: mlock of {} MB in file {file} (range {}/{}) failed: {}; the {} MB locked before it are released (STRATA_MLOCK_EXPERTS)",
+                    len >> 20, i + 1, ranges.len(), std::io::Error::last_os_error(), locked >> 20);
+                for &(_, s, n) in &ranges[..i] { crate::weights::munlock(s, n); }
+                return 0;
+            }
+            locked += len;
+        }
+        if locked > 0 {
+            crate::say!("expert pages: locked {} MB of {} ranges (STRATA_MLOCK_EXPERTS; mlocked pages are not evictable)",
+                locked >> 20, ranges.len());
+        }
+        locked
+    }
+
+
+    /// (address, length) of the files held in anonymous memory (`arena`): memory a backend may pin for its kernels.
+    pub fn anon_spans(&self) -> Vec<(usize, usize)> {
+        self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()
     }
 
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {
-        Self::open_one(path, 0, false).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
+        Self::head(path).ok()?.meta.get("general.architecture")?.as_str().map(str::to_owned)
     }
 
-    fn open_one(path: &Path, file: usize, read: bool) -> anyhow::Result<Gguf> {
+    /// The first shard of a model, opened for its metadata and tensor list only: the file is not read into the page
+    /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
+    pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
+
+    /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.
+    pub fn is_mtp_head(&self) -> bool {
+        self.tensors.keys().any(|k| k.contains(".nextn.eh_proj.")) && !self.tensors.keys().any(|k| k.starts_with("blk.0."))
+    }
+
+    fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
         // Expert rows are 2 MB apart in a file the page cache reads at random: huge pages save TLB misses.
@@ -132,8 +353,7 @@ impl Gguf {
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
-        crate::weights::preload(&mmap, read && !crate::weights::net_fs(path));
-        let mmap = std::sync::Arc::new(Map(mmap));
+        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
@@ -149,42 +369,35 @@ impl Gguf {
         for _ in 0..nt {
             let name = c.str()?;
             let nd = c.u32()?;
-            anyhow::ensure!((1..=4).contains(&nd), "GGUF invalid tensor rank {nd} for {name}");
             let dims = (0..nd).map(|_| c.u64()).collect::<anyhow::Result<Vec<_>>>()?;
             let (ty, offset) = (c.u32()?, c.u64()?);
-            anyhow::ensure!(dims.iter().all(|&d| d != 0), "GGUF zero tensor dimension for {name}");
-            anyhow::ensure!(!tensors.contains_key(&name), "GGUF duplicate tensor {name}");
             tensors.insert(name.clone(), TensorInfo { name, dims, ty, offset, file });
         }
         let align = usize::try_from(meta.get("general.alignment").and_then(Value::as_u64).unwrap_or(32))
             .context("GGUF alignment out of range")?;
         let data_offset = c.p.checked_next_multiple_of(align).context("invalid GGUF alignment")?;
-        // Reject inconsistent layouts before row_bytes (which assumes a validated shape) or a slice.
-        // Keep the auxiliary-tensor path for unsupported GGML types, but validate their starting offsets too.
-        let available = (mmap.0.len() as u64).checked_sub(data_offset as u64);
+        // A cut-off download keeps a valid header; catch it here, not as a slice panic in `bytes`.
         for t in tensors.values() {
-            let n = if let Ok(ty) = GgmlType::from_u32(t.ty) {
-                let block = ty.block_elems() as u64;
-                anyhow::ensure!(t.dims[0] % block == 0, "GGUF incomplete quantization block in {}", t.name);
-                let rows = t.dims[1..].iter().try_fold(1u64, |a, &d| a.checked_mul(d));
-                (t.dims[0] / block).checked_mul(ty.block_bytes() as u64)
-                    .and_then(|rb| rows.and_then(|r| rb.checked_mul(r)))
-            } else { Some(0) };  // raw_bytes checks the requested range for auxiliary tensors
-            if n.and_then(|n| n.checked_add(t.offset)).zip(available).is_none_or(|(end, len)| end > len) {
+            let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };  // Weights::validate reports it
+            let n = t.dims.iter().skip(1).try_fold(ty.row_bytes(t.dims.first().copied().unwrap_or(0)) as u64, |a, &d| a.checked_mul(d));
+            if n.and_then(|n| n.checked_add(t.offset)).is_none_or(|e| e > (mmap.0.len() as u64).saturating_sub(data_offset as u64)) {
                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
             }
         }
-        Ok(Gguf { meta, tensors, files: vec![(mmap, data_offset)] })
-    }
-
-    /// Only existing file-backed ranges may be imported; synthesized/heap tensors never qualify.
-    pub(crate) fn mapped_source(&self, bytes: &[u8]) -> Option<(std::sync::Arc<Map>, usize)> {
-        let p = bytes.as_ptr() as usize;
-        self.files.iter().find_map(|(m, data)| {
-            let offset = p.checked_sub(m.0.as_ptr() as usize)?;
-            if offset < *data || offset.checked_add(bytes.len())? > m.0.len() { return None; }
-            Some((m.clone(), offset))
-        })
+        // A file that holds only the Qwen3.8 Flash-Next n-gram table (27 GB, a few rows read a token, by `pread`) does
+        // not count toward the model's size in RAM and is not preloaded into the page cache: with it, a model whose
+        // weights fit was taken for one that does not (or had its experts pushed out of the page cache by the table),
+        // so a later miss on an expert read it from the drive again (IQ3_XXS: CPU worker time a token down ~8%).
+        if !Self::is_ple_only(&tensors) {
+            crate::weights::preload(&mmap.0, read && !crate::weights::net_fs(path));
+            mmap.2 = true;
+        }
+        #[cfg(target_os = "linux")]
+        if read { crate::weights::warn_compressed_fs(path); }
+        if read && mmap.2 && moe.arena && arena_wanted(mmap.0.len()) {
+            mmap.0 = Bytes::Anon(read_anon(&f, mmap.0.len(), path)?);
+        }
+        Ok(Gguf { moe, meta, tensors, files: vec![(mmap, data_offset)], ple_preload: None })
     }
 
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
@@ -202,12 +415,38 @@ impl Gguf {
 
     /// Raw bytes for auxiliary metadata tensors whose GGML type is not in `GgmlType` (e.g. EAGLE3 `d2t` I32/I64).
     pub fn raw_bytes(&self, t: &TensorInfo, byte_len: usize) -> anyhow::Result<&[u8]> {
-        let (mmap, data_offset) = self.files.get(t.file).context("GGUF tensor shard out of range")?;
-        let o = data_offset.checked_add(usize::try_from(t.offset)?).context("GGUF tensor offset overflow")?;
-        let end = o.checked_add(byte_len).context("GGUF tensor size overflow")?;
-        mmap.0.get(o..end).context("GGUF tensor bytes out of range")
+        let (mmap, data_offset) = &self.files[t.file];
+        let o = data_offset + t.offset as usize;
+        mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
     }
 }
+
+/// Whether a tensor name is one of the routed experts' matrices (`expert_cache::MATS`, which names the same three).
+fn is_expert(name: &str) -> bool {
+    ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().any(|s| name.ends_with(s))
+}
+
+/// The page range `start..end` that covers `at..at + n`, rounded outward to 4096-byte pages (`mlock` rounds to pages
+/// itself, so this only makes the accounting in `mlock_experts` exact).
+fn page_range(at: usize, n: usize) -> (usize, usize) {
+    (at & !4095, (at + n + 4095) & !4095)
+}
+
+/// Merges the (file, start, len) ranges that touch or overlap, sorted by file and start. Two expert tensors can share
+/// a page (and so a range) and adjacent tensors leave no gap; locking overlapping ranges twice would count the shared
+/// pages twice.
+fn merge_ranges(mut rs: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    rs.sort_unstable();
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(rs.len());
+    for (f, s, l) in rs {
+        match out.last_mut() {
+            Some((of, os, ol)) if *of == f && s <= *os + *ol => *ol = (*os + *ol).max(s + l) - *os,
+            _ => out.push((f, s, l)),
+        }
+    }
+    out
+}
+
 
 const GGUF_ALIGNMENT: usize = 32;
 const GGUF_TYPE_UINT32: u32 = 4;
@@ -250,6 +489,34 @@ fn parse_safetensors<'a>(mmap: &'a [u8], st_path: &Path) -> anyhow::Result<BTree
         tensors.insert(name, StTensor { shape, dtype, raw });
     }
     Ok(tensors)
+}
+
+/// A selector codebook stored vocabulary-major (`[vocab, rank]`) as a tensor of shape `[rank, vocab]`, which the row
+/// quantizer then stores rank-major: one GGUF row a vocabulary entry. The conversion writes the file once, so the
+/// bytes live for the process rather than borrowing the checkpoint's map.
+fn swapped_rows<'a>(st: &StTensor<'a>, name: &str) -> anyhow::Result<StTensor<'static>> {
+    let (r, c) = (st.shape[0] as usize, st.shape[1] as usize);
+    let elem = match st.dtype.as_str() { "BF16" | "F16" => 2, "F32" => 4, dt => bail!("{name}: unsupported dtype {dt}") };
+    anyhow::ensure!(st.raw.len() == r * c * elem, "{name}: {} bytes for {r}x{c} {elem}-byte elements", st.raw.len());
+    let mut out = vec![0u8; st.raw.len()];
+    for i in 0..r {
+        for j in 0..c {
+            let (src, dst) = (i * c * elem + j * elem, (j * r + i) * elem);
+            out[dst..dst + elem].copy_from_slice(&st.raw[src..src + elem]);
+        }
+    }
+    Ok(StTensor { shape: vec![st.shape[1], st.shape[0]], dtype: st.dtype.clone(), raw: Box::leak(out.into_boxed_slice()) })
+}
+
+/// Whether a selector codebook of safetensors shape `shape` has to be transposed so that one GGUF row is one
+/// vocabulary entry over `rank`: `[vocab, rank]` is already that way, `[rank, vocab]` is not. The rank decides, not
+/// which side is longer, so a square or small-vocabulary codebook is not guessed.
+fn codebook_needs_transpose(shape: &[u64], rank: u64, name: &str) -> anyhow::Result<bool> {
+    match shape {
+        [_, r] if *r == rank => Ok(false),
+        [r, _] if *r == rank => Ok(true),
+        _ => bail!("{name}: shape {shape:?} has no side of the selector rank {rank}"),
+    }
 }
 
 fn convert_st_tensor<'a>(st: &StTensor<'a>, name: &str, dst_ty: u32) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
@@ -566,9 +833,18 @@ pub fn convert_safetensors_dflash_to_gguf(
     let mut push_t = |hf_name: &str, gguf_name: String, dst_ty: u32| -> anyhow::Result<()> {
         let st = tensors.get(hf_name).with_context(|| format!("{}: missing DFlash tensor {hf_name}", st_path.display()))?;
         let gguf_dims: Vec<u64> = st.shape.iter().copied().rev().collect();
+        // The loader reads one vocabulary entry as one GGUF row over the rank. The incoai DFlash2 checkpoints store
+        // the codebooks that way (`[vocab, rank]`); one stored `[rank, vocab]` is transposed.
+        let codebook_swapped = hf_name.ends_with("_codebook") && codebook_needs_transpose(&st.shape, selector_rank as u64, hf_name)?;
+        let gguf_dims: Vec<u64> = if codebook_swapped { st.shape.clone() } else { gguf_dims };
         let cols = *gguf_dims.first().unwrap_or(&0) as usize;
         let ty = if matches!(dst_ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0) && cols % 32 != 0 { GGML_TYPE_BF16 } else { dst_ty };
-        prepared.push((gguf_name, gguf_dims, ty, convert_st_tensor(st, hf_name, ty)?));
+        let data = if codebook_swapped {
+            // Transpose first, then quantize: the quantizer's row is then the rank, as `gguf_dims` says.
+            let t = swapped_rows(st, hf_name)?;
+            convert_st_tensor(&t, hf_name, ty)?
+        } else { convert_st_tensor(st, hf_name, ty)? };
+        prepared.push((gguf_name, gguf_dims, ty, data));
         Ok(())
     };
     push_t("fc.weight", "dflash.fc.weight".into(), GGML_TYPE_Q8_0)?;
@@ -647,4 +923,472 @@ pub fn convert_safetensors_dflash_to_gguf(
         std::fs::metadata(out_gguf).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0),
     );
     Ok(())
+}
+
+/// Whether the file fits in anonymous memory with 6 GiB to spare. Anonymous memory can be pinned for the GPU, which then reads some missed
+/// experts over PCIe beside the CPU (`GpuModel` host share); a mapped file cannot (CUDA refuses file pages).
+fn arena_wanted(len: usize) -> bool {
+    let free = crate::memory::available_ram().unwrap_or(0) as usize;
+    if free < len + (6 << 30) {
+        crate::say!("arena: {} MB do not fit in the {} MB of free RAM with 6 GB to spare: the file stays mapped", len >> 20, free >> 20);
+        return false;
+    }
+    true
+}
+
+/// Free RAM headroom kept when `STRATA_PRELOAD_PLE=1` warms a separate PLE shard into the evictable page cache.
+const PLE_PRELOAD_MARGIN: u64 = 4 << 30;
+
+/// Whether the mapped model (`mapped` bytes) plus a separate PLE shard (`len` bytes) fit in `budget` bytes of RAM
+/// with `PLE_PRELOAD_MARGIN` to spare.
+fn preload_ple_fits(mapped: u64, len: u64, budget: u64) -> bool {
+    mapped
+        .checked_add(len)
+        .and_then(|n| n.checked_add(PLE_PRELOAD_MARGIN))
+        .is_some_and(|need| budget >= need)
+}
+
+/// Pure gating predicate for `STRATA_PRELOAD_PLE`: enabled, local FS, and whole model + PLE shard fit in RAM budget.
+fn preload_ple_should_start(enabled: bool, on_net_fs: bool, mapped: u64, len: u64, budget: u64) -> bool {
+    enabled && !on_net_fs && preload_ple_fits(mapped, len, budget)
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_PLE_PRELOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `STRATA_PRELOAD_PLE=1`: opt-in sequential background read of a separate PLE shard into the evictable OS page cache
+/// (zero anonymous lock) only when the whole mapped model plus the PLE shard fit in the host RAM budget with 4 GiB
+/// to spare (otherwise PLE pages evict host-side experts from the page cache). Signalled to stop non-blockingly on drop.
+fn preload_ple_page_cache(path: &Path, len: usize) -> Option<PlePreload> {
+    let enabled = std::env::var_os("STRATA_PRELOAD_PLE").is_some_and(|v| !v.is_empty() && v != "0");
+    if !enabled {
+        return None;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("the PLE shard");
+    let on_net_fs = crate::weights::is_net_fs(path);
+    if on_net_fs {
+        crate::say!("STRATA_PRELOAD_PLE: {name} is on a network file system, skipped");
+        return None;
+    }
+    let mapped = crate::weights::mapped_bytes();
+    let budget = crate::weights::ram_budget().unwrap_or(0);
+    if !preload_ple_should_start(enabled, on_net_fs, mapped, len as u64, budget) {
+        crate::say!(
+            "STRATA_PRELOAD_PLE: {} MB model + {} MB of {name} do not fit in the {} MB RAM budget with 4 GB to spare, skipped",
+            mapped >> 20, len >> 20, budget >> 20,
+        );
+        return None;
+    }
+    let owned = path.to_path_buf();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = std::sync::Arc::clone(&cancel);
+    let th = match std::thread::Builder::new().name("strata-ple-preload".into()).spawn(move || {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(&owned) else { return };
+        let mut buf = vec![0u8; (1 << 20).min(len.max(4096))];
+        while !cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            match f.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }) {
+        Ok(th) => th,
+        Err(e) => {
+            crate::say!("STRATA_PRELOAD_PLE: failed to spawn background reader for {name}: {e}");
+            return None;
+        }
+    };
+    crate::say!("reading {} MB of {name} into the page cache in the background (STRATA_PRELOAD_PLE)", len >> 20);
+    #[cfg(test)]
+    THREAD_PLE_PRELOADS.with(|c| c.set(c.get() + 1));
+    #[cfg(not(test))]
+    let _ = th;
+    Some(PlePreload {
+        cancel,
+        #[cfg(test)]
+        th: Some(th),
+    })
+}
+
+fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(dst, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut dst, mut off) = (dst, off);
+        while !dst.is_empty() {
+            match f.seek_read(dst, off) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    dst = &mut dst[n..];
+                    off += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (f, dst, off);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// The file in anonymous memory, read by one thread a CPU in 64 MB pieces; each piece then leaves the page cache, so
+/// the file is not held twice.
+fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memmap2::MmapMut> {
+    let t = std::time::Instant::now();
+    let mut m = memmap2::MmapMut::map_anon(len)?;
+    #[cfg(target_os = "linux")]
+    let _ = m.advise(memmap2::Advice::HugePage);
+    const PIECE: usize = 64 << 20;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let base = m.as_mut_ptr() as usize;
+    let k = std::thread::available_parallelism().map_or(4, |k| k.get()).min(16);
+    std::thread::scope(|s| -> anyhow::Result<()> {
+        let hs: Vec<_> = (0..k).map(|_| s.spawn(|| -> anyhow::Result<()> {
+            loop {
+                let a = next.fetch_add(PIECE, std::sync::atomic::Ordering::Relaxed);
+                if a >= len { return Ok(()); }
+                let n = PIECE.min(len - a);
+                let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, n) };
+                read_exact_at(f, dst, a as u64)?;
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+                    use std::os::fd::AsRawFd;
+                    posix_fadvise(f.as_raw_fd(), a as i64, n as i64, 4);
+                }
+            }
+        })).collect();
+        for h in hs { h.join().map_err(|_| anyhow::anyhow!("arena reader panicked"))??; }
+        Ok(())
+    })?;
+    crate::say!("arena: {} MB of {} in anonymous memory in {:.1} s", len >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"), t.elapsed().as_secs_f64());
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF v3 file of F32 tensors of `bytes` bytes each, laid out in `order`, as `(name, bytes)`.
+    fn write_gguf(path: &Path, tensors: &[(&str, usize)]) {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let mut off = 0usize;
+        for &(name, bytes) in tensors {
+            push_gguf_str(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend((bytes as u64 / 4).to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(GGML_TYPE_F32.to_le_bytes());
+            b.extend((off as u64).to_le_bytes());
+            off += bytes.next_multiple_of(GGUF_ALIGNMENT);
+        }
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + off, 0);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    /// A codebook is transposed only when stored rank-first; the rank, not the longer side, decides, so a square or
+    /// small-vocabulary codebook keeps its rows. A shape without the rank is an error.
+    #[test]
+    fn codebook_orientation_follows_the_rank() {
+        assert!(!codebook_needs_transpose(&[248320, 256], 256, "c").unwrap());
+        assert!(codebook_needs_transpose(&[256, 248320], 256, "c").unwrap());
+        assert!(!codebook_needs_transpose(&[64, 128], 128, "c").unwrap());
+        assert!(!codebook_needs_transpose(&[128, 128], 128, "c").unwrap());
+        assert!(codebook_needs_transpose(&[128, 64], 128, "c").unwrap());
+        assert!(codebook_needs_transpose(&[256, 100, 3], 256, "c").is_err());
+        assert!(codebook_needs_transpose(&[100, 300], 256, "c").is_err());
+        // The transpose itself: [2, 3] BF16 becomes [3, 2] with element (i, j) at (j, i).
+        let raw: Vec<u8> = (0u16..6).flat_map(|v| v.to_le_bytes()).collect();
+        let st = StTensor { shape: vec![2, 3], dtype: "BF16".into(), raw: &raw };
+        let t = swapped_rows(&st, "c").unwrap();
+        assert_eq!(t.shape, vec![3, 2]);
+        let got: Vec<u16> = t.raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(got, vec![0, 3, 1, 4, 2, 5]);
+    }
+
+    /// Only the three `*_exps` kinds are expert tensors; dense weights, norms and the n-gram table are not.
+    #[test]
+    fn expert_filter_names_three_tensors() {
+        for n in ["blk.0.ffn_gate_exps.weight", "blk.47.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"] { assert!(is_expert(n), "{n}"); }
+        for n in ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight",
+            "token_embd.weight", "output.weight", "per_layer_token_embd.weight", "ffn_gate_exps.bias"] { assert!(!is_expert(n), "{n}"); }
+    }
+
+    /// A file with the nextn block and no layer 0 is an MTP head; a model that carries its own head is not.
+    #[test]
+    fn mtp_head_is_the_nextn_block_alone() {
+        let p = std::env::temp_dir().join(format!("strata-{}-mtp.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.40.nextn.eh_proj.weight", 64), ("blk.40.attn_norm.weight", 64)]);
+        let head = Gguf::head(&p).unwrap().is_mtp_head();
+        write_gguf(&p, &[("blk.0.attn_norm.weight", 64), ("blk.40.nextn.eh_proj.weight", 64)]);
+        let full = Gguf::head(&p).unwrap().is_mtp_head();
+        std::fs::remove_file(&p).unwrap();
+        assert!(head && !full);
+    }
+
+    /// Page ranges round outward and overlapping ones merge into one that covers each byte once.
+    #[test]
+    fn page_ranges_merge_once() {
+        assert_eq!(page_range(0, 1), (0, 4096));
+        assert_eq!(page_range(4096, 4096), (4096, 8192));
+        assert_eq!(page_range(1, 8192), (0, 12288));
+        let m = merge_ranges(vec![(0, 8192, 4096), (0, 0, 8192), (1, 0, 4096), (1, 0, 4096), (0, 12288, 4096), (0, 20000, 32)]);
+        assert_eq!(m, vec![(0, 0, 16384), (0, 20000, 32), (1, 0, 4096)]);
+        let sum: usize = m.iter().map(|r| r.2).sum();
+        assert_eq!(sum, 16384 + 32 + 4096, "a shared page is in one range only");
+    }
+
+    /// `expert_ranges` covers exactly the expert tensors of a mapped file, page-aligned, and leaves a dense tensor
+    /// outside them alone; `mlock_experts` locks that many bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expert_ranges_cover_the_expert_tensors() {
+        let p = std::env::temp_dir().join(format!("strata-{}-experts.gguf", std::process::id()));
+        write_gguf(&p, &[("blk.0.ffn_gate.weight", 4096), ("blk.0.ffn_gate_exps.weight", 4096), ("blk.0.ffn_up_exps.weight", 4096),
+            ("per_layer_token_embd.weight", 8192), ("blk.1.ffn_down_exps.weight", 4096)]);
+        let g = Gguf::open(&p).unwrap();
+        let r = g.expert_ranges();
+        assert_eq!(r.len(), 2, "{r:?}");
+        let (mmap, _) = &g.files[r[0].0];
+        let base = mmap.0.as_ptr() as usize;
+        // The first two experts are adjacent: one page-aligned range starting at the first expert's data.
+        let first = base + g.files[0].1 + g.tensors["blk.0.ffn_gate_exps.weight"].offset as usize;
+        assert_eq!(r[0], (0, first & !4095, (first + 8192 + 4095 & !4095) - (first & !4095)));
+        assert!(r[1].1 > base, "second range is in the mapped file");
+        assert!(r.iter().all(|&(_, s, _)| s % 4096 == 0));
+        let want: usize = r.iter().map(|x| x.2).sum();
+        assert_eq!(g.mlock_experts(), want, "every range locks, and returns its bytes");
+        drop(g);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// A PLE-only n-gram table GGUF (and truncated files) must never trigger page-cache preloading or count toward mapped RAM.
+    #[test]
+    fn ple_only_file_is_not_preloaded() {
+        let _env = PleEnvGuard::set(None);
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-preload", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ple = d.join("engram.gguf");
+        let weights = d.join("weights.gguf");
+        let truncated = d.join("truncated.gguf");
+        write_gguf(&ple, &[(PLE_TENSOR, 64)]);
+        write_gguf(&weights, &[("blk.0.attn_norm.weight", 64)]);
+        let raw = std::fs::read(&weights).unwrap();
+        std::fs::write(&truncated, &raw[..raw.len() - 4]).unwrap();
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g_ple = Gguf::open(&ple).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert!(!g_ple.files[0].0.2, "PLE-only file must not count toward mapped RAM");
+        assert_eq!((t1, r1, s1), (t0, r0, s0), "PLE-only file must not call weights::preload");
+
+        assert!(Gguf::open(&truncated).is_err());
+        let (t2, r2, s2) = crate::weights::thread_preload_counts();
+        assert_eq!((t2, r2, s2), (t1, r1, s1), "truncated GGUF must not call weights::preload");
+
+        let g_w = Gguf::open(&weights).unwrap();
+        let (t3, r3, s3) = crate::weights::thread_preload_counts();
+        assert!(g_w.files[0].0.2, "normal weight file must count toward mapped RAM");
+        assert_eq!((t3, r3), (t2 + 1, r2 + 1), "normal weight file should call weights::preload with read=true");
+        if crate::weights::fits_ram() {
+            assert_eq!(s3, s2 + 1, "normal weight file should start background preload when fitting RAM");
+        }
+
+        drop((g_ple, g_w));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When `--ple` replaces an existing PLE-only sibling shard, the sibling is never retained in `files` and only the
+    /// weight shard is preloaded/counted toward mapped RAM.
+    #[test]
+    fn ple_sibling_override_does_not_map_or_preload_sibling() {
+        let _env = PleEnvGuard::set(None);
+        fn write_split(path: &Path, tensor: &str, split_no: u16) {
+            let mut b = Vec::new();
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(2u64.to_le_bytes());
+            push_gguf_str(&mut b, "split.count");
+            b.extend(2u32.to_le_bytes());
+            b.extend(2u16.to_le_bytes());
+            push_gguf_str(&mut b, "split.no");
+            b.extend(2u32.to_le_bytes());
+            b.extend(split_no.to_le_bytes());
+            push_gguf_str(&mut b, tensor);
+            b.extend(1u32.to_le_bytes());
+            b.extend(4u64.to_le_bytes());
+            b.extend(GGML_TYPE_F32.to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+            b.resize(b.len() + 16, 0);
+            std::fs::write(path, &b).unwrap();
+        }
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-sibling-files", std::process::id()));
+        let ssd = d.join("ssd");
+        std::fs::create_dir_all(&ssd).unwrap();
+        let p1 = d.join("m-00001-of-00002.gguf");
+        let hdd_p2 = d.join("m-00002-of-00002.gguf");
+        let ssd_p2 = ssd.join("m-00002-of-00002.gguf");
+        write_split(&p1, "blk.0.attn_norm.weight", 0);
+        write_split(&hdd_p2, PLE_TENSOR, 1);
+        write_split(&ssd_p2, PLE_TENSOR, 1);
+
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let g = Gguf::open_with_ple(&p1, MoeOptions::default(), Some(ssd_p2.clone())).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        assert_eq!(g.files.len(), 2, "sibling HDD shard must not stay mapped in files");
+        assert_eq!(g.files[0].0.1, p1);
+        assert_eq!(g.files[1].0.1, ssd_p2);
+        assert!(g.files[0].0.2, "main weight shard counts toward mapped RAM");
+        assert!(!g.files[1].0.2, "PLE shard does not count toward mapped RAM");
+        assert_eq!((t1, r1), (t0 + 1, r0 + 1), "only the main weight shard should call weights::preload");
+        if crate::weights::fits_ram() {
+            assert_eq!(s1, s0 + 1);
+        }
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    static PLE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Panic-safe RAII guard serialising `STRATA_PRELOAD_PLE` mutation and restoring its prior value on drop.
+    struct PleEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl PleEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let lock = PLE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("STRATA_PRELOAD_PLE");
+            match val {
+                Some(v) => unsafe { std::env::set_var("STRATA_PRELOAD_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") },
+            }
+            Self { _lock: lock, prev }
+        }
+
+        fn update(&self, val: Option<&str>) {
+            match val {
+                Some(v) => unsafe { std::env::set_var("STRATA_PRELOAD_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") },
+            }
+        }
+    }
+
+    impl Drop for PleEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.as_deref() {
+                Some(v) => unsafe { std::env::set_var("STRATA_PRELOAD_PLE", v) },
+                None => unsafe { std::env::remove_var("STRATA_PRELOAD_PLE") },
+            }
+        }
+    }
+
+    /// `STRATA_PRELOAD_PLE=1` warms a separate PLE shard once into the evictable OS page cache in the background
+    /// without counting it toward mapped RAM or anonymous CUDA spans, ignores `"0"` / `""`, never double-starts on
+    /// `--ple` split overrides, and cancels non-blockingly on drop.
+    #[test]
+    fn ple_only_file_preloads_when_opted_in() {
+        // Standalone PLE fits with 4 GiB margin; combined model + PLE must ALSO fit so PLE never evicts host experts.
+        assert!(preload_ple_fits(0, 15 << 30, 19 << 30));
+        assert!(!preload_ple_fits(0, 15 << 30, 18 << 30));
+        assert!(preload_ple_fits(27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_fits(27 << 30, 15 << 30, 45 << 30));
+        assert!(!preload_ple_fits(27 << 30, 15 << 30, 32 << 30));
+        assert!(!preload_ple_fits(u64::MAX, 1, u64::MAX));
+        assert!(preload_ple_should_start(true, false, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(false, false, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(true, true, 27 << 30, 15 << 30, 46 << 30));
+        assert!(!preload_ple_should_start(true, false, 27 << 30, 15 << 30, 32 << 30));
+
+        let env = PleEnvGuard::set(None);
+        let d = std::env::temp_dir().join(format!("strata-{}-ple-optin", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ple = d.join("engram.gguf");
+        write_gguf(&ple, &[(PLE_TENSOR, 64)]);
+
+        // "0" and empty string must remain disabled.
+        for off in ["0", ""] {
+            env.update(Some(off));
+            let p0 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+            let g = Gguf::open(&ple).unwrap();
+            let p1 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+            assert_eq!(p1, p0, "STRATA_PRELOAD_PLE={off:?} must not start PLE preload");
+            assert!(g.ple_preload.is_none());
+            drop(g);
+        }
+
+        // Enabled on standalone PLE-only file.
+        env.update(Some("1"));
+        let (t0, r0, s0) = crate::weights::thread_preload_counts();
+        let p0 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        let mut g = Gguf::open(&ple).unwrap();
+        let (t1, r1, s1) = crate::weights::thread_preload_counts();
+        let p1 = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+
+        assert!(!g.files[0].0.2, "opt-in PLE preload must still not count toward mapped RAM");
+        assert_eq!((t1, r1, s1), (t0, r0, s0), "opt-in PLE preload must not call weights::preload");
+        assert!(g.anon_spans().is_empty(), "opt-in PLE preload must stay file-backed (evictable page cache)");
+        assert_eq!(p1 - p0, usize::from(g.ple_preload.is_some()), "spawn counter must match handle presence");
+        if let Some(p) = g.ple_preload.as_mut() {
+            p.join();
+            assert!(p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        drop(g);
+
+        // Enabled with missing shard + `--ple` override (non-matching split.no): must start at most ONCE.
+        let p1_path = d.join("m-00001-of-00002.gguf");
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        push_gguf_str(&mut b, "split.count");
+        b.extend(2u32.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        push_gguf_str(&mut b, "split.no");
+        b.extend(2u32.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        push_gguf_str(&mut b, "blk.0.attn_norm.weight");
+        b.extend(1u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(GGML_TYPE_F32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(GGUF_ALIGNMENT), 0);
+        b.resize(b.len() + 16, 0);
+        std::fs::write(&p1_path, &b).unwrap();
+
+        let p2_before = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        let mut g_split = Gguf::open_with_ple(&p1_path, MoeOptions::default(), Some(ple.clone())).unwrap();
+        let p2_after = THREAD_PLE_PRELOADS.with(std::cell::Cell::get);
+        assert_eq!(
+            p2_after - p2_before,
+            usize::from(g_split.ple_preload.is_some()),
+            "missing-shard --ple override must start at most one PLE preload",
+        );
+        if let Some(p) = g_split.ple_preload.as_mut() {
+            p.join();
+        }
+        drop(g_split);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

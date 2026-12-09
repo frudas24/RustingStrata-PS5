@@ -89,15 +89,44 @@ impl VisionProjector {
         Ok((nx, ny))
     }
 
+    /// Peak GPU VRAM (bytes) needed to encode an image with merged token grid `(nx, ny)`, including headroom for
+    /// layer weights and backend scratch.
+    pub fn vram_bytes(&self, nx: usize, ny: usize) -> usize {
+        let c = &self.model.cfg;
+        let m = c.n_merge.max(1);
+        let n_patches = nx.saturating_mul(ny).saturating_mul(m).saturating_mul(m);
+        let headroom = 128 << 20;
+        match c.kind {
+            ProjectorKind::Qwen3Vl => {
+                let e = c.n_embd;
+                let ff = c.n_ff.next_multiple_of(64);
+                let act = 5usize.saturating_mul(4).saturating_mul(n_patches).saturating_mul(e)
+                    .saturating_add(4usize.saturating_mul(2048usize.min(n_patches)).saturating_mul(ff));
+                let weights = 2usize.saturating_mul(4).saturating_mul(e).saturating_mul(ff);
+                act.saturating_add(weights).saturating_add(headroom)
+            }
+            _ => 4usize.saturating_mul(4).saturating_mul(n_patches).saturating_mul(c.n_embd).saturating_add(headroom),
+        }
+    }
+
     /// Run the encoder. Returns `nx * ny` rows of `projection_dim` features in row-major token order.
     pub fn encode(&self, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
         match self.model.cfg.kind {
-            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img),
+            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img, None),
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
+    }
+
+    /// Encode two frames as one Qwen3-VL video group: `f0` goes through `v.patch_embd.weight`, `f1` through
+    /// `v.patch_embd.weight.1`. Both frames must be the same size.
+    pub fn encode_pair(&self, f0: &PreprocessedImage, f1: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(self.model.cfg.kind == ProjectorKind::Qwen3Vl, "video pairs need a qwen3vl_merger projector");
+        anyhow::ensure!(f0.width == f1.width && f0.height == f1.height,
+            "video frames differ in size: {}x{} vs {}x{}", f0.width, f0.height, f1.width, f1.height);
+        encode_qwen3vl(self, f0, Some(f1))
     }
 }
 
@@ -112,19 +141,19 @@ fn merge_shape(c: &ClipConfig, img: &PreprocessedImage) -> anyhow::Result<(usize
     Ok((nx, ny, mx, my))
 }
 
-/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
-/// then the `mm.0`/`mm.2` merger.
-fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+/// Qwen3-VL patch convolution: `[n_patches][n_embd]` rows in raster order, before position embeddings.
+/// `w0` reads `f0` and `w1` reads `f1`; without `f1` both read `f0`, which is the still-image path
+/// (`dot(w0, patch) + dot(w1, patch) + bias`). A video pair instead puts its other frame under `w1`.
+pub fn qwen3vl_patch_embed(p: &VisionProjector, f0: &PreprocessedImage, f1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<f32>> {
     let c = &p.model.cfg;
-    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
-    let m = c.n_merge;
-    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let (n_patches_x, n_patches_y, _, _) = merge_shape(c, f0)?;
+    let f1 = f1.unwrap_or(f0);
+    anyhow::ensure!(f0.width == f1.width && f0.height == f1.height, "qwen3vl patch embed: frames differ in size");
     let n_patches = n_patches_x * n_patches_y;
-    let n_merged = mx * my;
     let n_embd = c.n_embd;
     let patch_area = c.patch_size * c.patch_size * 3;
 
-    // 1. patch convolution. `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
+    // `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
     let w0 = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(patch_area))?);
     let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?);
     let bias = p.model.tensor("v.patch_embd.bias")?;
@@ -134,21 +163,41 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % n_patches_x;
         let py = q / n_patches_x;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+        let gather = |img: &PreprocessedImage, patch: &mut [f32]| {
+            for ky in 0..c.patch_size {
+                for kx in 0..c.patch_size {
+                    for ch in 0..3 {
+                        let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
+                        patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+                    }
                 }
             }
-        }
+        };
+        let mut patch0 = vec![0f32; patch_area];
+        let mut patch1 = vec![0f32; patch_area];
+        gather(f0, &mut patch0);
+        gather(f1, &mut patch1);
         for (o, (r0, r1)) in w0.chunks_exact(patch_area).zip(w1.chunks_exact(patch_area)).enumerate() {
-            let mut v = r0.iter().zip(&patch).map(|(a, b)| a * b).sum::<f32>();
-            v += r1.iter().zip(&patch).map(|(a, b)| a * b).sum::<f32>();
+            let v = crate::weights::dot(r0, &patch0) + crate::weights::dot(r1, &patch1);
             xs[o] = v + patch_bias[o];
         }
     });
+    Ok(x)
+}
+
+/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
+/// then the `mm.0`/`mm.2` merger.
+fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<Vec<f32>>> {
+    let c = &p.model.cfg;
+    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
+    let m = c.n_merge;
+    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let n_patches = n_patches_x * n_patches_y;
+    let n_merged = mx * my;
+    let n_embd = c.n_embd;
+
+    // 1. patch convolution.
+    let mut x = qwen3vl_patch_embed(p, img, img1)?;
 
     // 2. learned 2-D position embedding, resized from 48x48 to the actual patch grid.
     let pos = p.model.to_f32("v.position_embd.weight")?;
@@ -188,7 +237,9 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     // 4. transformer blocks.
     let base = 10000.0f32;
     let scale = 1.0 / (c.d_head as f32).sqrt();
-    for il in 0..c.n_layer {
+    static BLOCKS_OFF: AtomicBool = AtomicBool::new(false);
+    let on = on_gpu(&BLOCKS_OFF, |b| qwen3vl_blocks_gpu(b, p, &mut x, n_patches, mx)).is_some();
+    for il in (0..c.n_layer).filter(|_| !on) {
         let ln1w = p.model.to_f32(&format!("v.blk.{il}.ln1.weight"))?;
         let ln1b = p.model.to_f32(&format!("v.blk.{il}.ln1.bias"))?;
         let ln2w = p.model.to_f32(&format!("v.blk.{il}.ln2.weight"))?;
@@ -754,17 +805,55 @@ pub fn use_gpu(kind: Option<String>, device: usize) {
     if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device)); }
 }
 
-/// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A failure is
-/// said and sets `off`: that operation stays on the CPU from then on.
-// ponytail: one failure (out of VRAM too) keeps the operation on the CPU for the rest of the run.
+/// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
+pub fn gpu_enabled() -> bool { GPU_AT.get().is_some() }
+
+fn is_oom_error(e: &anyhow::Error) -> bool {
+    if let Some(err) = e.downcast_ref::<cudarc::driver::result::DriverError>() {
+        return err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if let Some(err) = e.downcast_ref::<ash::vk::Result>() {
+        return matches!(*err, ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    }
+    if e.downcast_ref::<std::io::Error>().is_some_and(|err| err.kind() == std::io::ErrorKind::OutOfMemory) {
+        return true;
+    }
+    // HIP and some backend wrappers expose only a diagnostic string.
+    let s = format!("{e:#}").to_lowercase().replace('_', " ");
+    s.rsplit(':').next().is_some_and(|msg| msg.trim() == "device memory")
+        || s.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "oom")
+        || ["out of memory", "outofmemory", "out of device memory", "out of host memory",
+            "allocation failed", "alloc failed", "failed to allocate", "insufficient device memory",
+            "not enough device memory", "device memory exhausted", "hiperrormemoryallocation"].iter().any(|k| s.contains(k))
+}
+
+fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Error) {
+    if is_oom_error(error) {
+        *backend = None;
+    } else {
+        off.store(true, Relaxed);
+    }
+}
+
+/// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A non-OOM
+/// failure sets `off` so an unsupported shape/kernel stays on the CPU; transient OOMs can retry once VRAM is free.
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
     let (kind, device) = GPU_AT.get()?;
     if off.load(Relaxed) { return None; }
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.get_or_insert_with(|| crate::backend::open(kind.as_deref(), *device)
-        .inspect_err(|e| crate::say!("vision: no GPU ({e:#}), images encode on the CPU")).ok());
-    f(b.as_deref()?).inspect_err(|e| {
-        off.store(true, Relaxed);
+    if g.is_none() {
+        match crate::backend::open(kind.as_deref(), *device) {
+            Ok(b) => *g = Some(Some(b)),
+            Err(e) => {
+                crate::say!("vision: no GPU ({e:#}), images encode on the CPU");
+                if !is_oom_error(&e) { *g = Some(None); }
+                return None;
+            }
+        }
+    }
+    let b = g.as_ref()?.as_deref()?;
+    f(b).inspect_err(|e| {
+        gpu_failure(&mut *g, off, e);
         crate::say!("vision: {e:#}; that part runs on the CPU");
     }).ok()
 }
@@ -792,6 +881,94 @@ fn get(b: &dyn Backend, buf: &crate::backend::Buf, out: &mut [f32]) -> anyhow::R
     b.dtoh(buf, 0, unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), 4 * out.len()) })
 }
 
+/// `w` on the GPU and the column count it has there. The GEMM takes columns in steps of 64; a weight with other widths
+/// (Qwen3-VL's ffn_down: 4304) goes up with zero columns added (BF16 and F32 as they are, other types as F32), and x
+/// needs them too.
+fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usize)> {
+    let cols = w.cols.next_multiple_of(64);
+    Ok(if w.cols % 64 == 0 { (b.upload(w)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
+        let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
+        let mut raw = vec![0u8; w.rows * pb];
+        for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }
+        let buf = b.alloc(raw.len())?;
+        b.htod(&raw, &buf, 0)?;
+        (GpuTensor::new(w.ty, w.rows, cols, buf).with_scale(w.scale), cols)
+    } else {
+        let mut f = vec![0f32; w.rows * cols];
+        for (r, row) in f.chunks_exact_mut(cols).enumerate() { w.row(r, &mut row[..w.cols]); }
+        (GpuTensor::new(GgmlType::F32, w.rows, cols, put(b, &f)?), cols)
+    })
+}
+
+/// Qwen3-VL transformer blocks on the GPU, as the CPU loop in `encode_qwen3vl` does them. x goes up once and comes
+/// back once: with each matmul and the attention on their own, the host copies took most of the time (#149).
+fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, mx: usize) -> anyhow::Result<()> {
+    let c = &p.model.cfg;
+    let e = c.n_embd;
+    anyhow::ensure!(n <= 65535 && x.len() == n * e && c.n_head * c.d_head == e, "vision: {n} patches or the head shape do not fit the GPU blocks");
+    let act = match c.ffn { FfnKind::Gelu => 1, FfnKind::GeluErf => 2, FfnKind::GeluQuick => 3, FfnKind::Silu => 4 };
+    // Five [n][e] buffers; the FFN runs `R` rows at a time, so its wide middle stays small (the text model has most of
+    // the VRAM). h holds the norms and the attention output, q the projections back to e.
+    const R: usize = 2048;
+    let ff = c.n_ff.next_multiple_of(64);
+    let xb = put(b, x)?;
+    let [h, q, k, v] = [(); 4].map(|_| b.alloc(4 * n * e));
+    let (h, q, k, v) = (h?, q?, k?, v?);
+    let up = b.alloc(4 * R.min(n) * ff)?;
+    b.memset(&up)?; // the padding columns stay 0
+    let vec = |name: String| p.model.to_f32(&name).and_then(|f| put(b, &f));
+    let f = |buf: &crate::backend::Buf, row: usize, width: usize| buf.addr() + (4 * row * width) as u64;
+    // y = act(W src + bias) for rows r..r + m; src rows `xs` floats apart, y rows `ys`.
+    let linear = |gw: &GpuTensor, bias: u64, m: usize, src: u64, xs: usize, y: u64, ys: usize, act: i32| -> anyhow::Result<()> {
+        b.gemm_dense(gw, m, src, xs, y, ys, 0)?;
+        b.vit_bias(y, ys, bias, m, gw.rows, act)
+    };
+    let scale = 1.0 / (c.d_head as f32).sqrt();
+    for il in 0..c.n_layer {
+        let name = |s: &str| format!("v.blk.{il}.{s}");
+        let w = |s: &str| p.model.tensor(&name(s)).and_then(|t| upload_weight(b, &t)).map(|(g, _)| g);
+        b.vit_norm(xb.addr(), h.addr(), vec(name("ln1.weight"))?.addr(), vec(name("ln1.bias"))?.addr(), n, e, c.eps)?;
+        // The kernels do not bound-check: a mmproj with other shapes must stop here (the CPU path then runs).
+        let shape = |s: &str, cols: usize, rows: usize| -> anyhow::Result<()> {
+            let t = p.model.tensor(&name(s))?;
+            anyhow::ensure!(t.cols == cols && t.rows == rows, "vision: {s} is {}x{}, not {cols}x{rows}", t.cols, t.rows);
+            Ok(())
+        };
+        for (s, cols, rows) in [("attn_qkv.weight", e, 3 * e), ("attn_out.weight", e, e), ("ffn_up.weight", e, c.n_ff), ("ffn_down.weight", c.n_ff, e)] {
+            shape(s, cols, rows)?;
+        }
+        for (s, len) in [("ln1.weight", e), ("ln1.bias", e), ("ln2.weight", e), ("ln2.bias", e), ("attn_qkv.bias", 3 * e), ("attn_out.bias", e), ("ffn_up.bias", c.n_ff), ("ffn_down.bias", e)] {
+            anyhow::ensure!(p.model.to_f32(&name(s))?.len() == len, "vision: {s} is not {len} long");
+        }
+        let qkv = p.model.tensor(&name("attn_qkv.weight"))?;
+        let qkv_b = vec(name("attn_qkv.bias"))?;
+        let rb = qkv.data.len() / qkv.rows;
+        let mut keep = Vec::new();
+        for (j, dst) in [&q, &k, &v].into_iter().enumerate() {
+            let wj = Tensor { ty: qkv.ty, cols: qkv.cols, rows: e, data: &qkv.data[j * e * rb..(j + 1) * e * rb], scale: qkv.scale };
+            keep.push(upload_weight(b, &wj)?.0);
+            linear(&keep[j], qkv_b.addr() + (4 * j * e) as u64, n, h.addr(), e, dst.addr(), e, 0)?;
+        }
+        b.vit_rope(q.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
+        b.vit_rope(k.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
+        b.vit_attn(q.addr(), k.addr(), v.addr(), h.addr(), n, c.n_head, c.d_head, scale)?;
+        let (wo, ob) = (w("attn_out.weight")?, vec(name("attn_out.bias"))?);
+        linear(&wo, ob.addr(), n, h.addr(), e, q.addr(), e, 0)?;
+        b.add(xb.addr(), q.addr(), n * e)?;
+        b.vit_norm(xb.addr(), h.addr(), vec(name("ln2.weight"))?.addr(), vec(name("ln2.bias"))?.addr(), n, e, c.eps)?;
+        let (wu, ub, wd, db) = (w("ffn_up.weight")?, vec(name("ffn_up.bias"))?, w("ffn_down.weight")?, vec(name("ffn_down.bias"))?);
+        for r in (0..n).step_by(R) {
+            let m = R.min(n - r);
+            linear(&wu, ub.addr(), m, f(&h, r, e), e, up.addr(), ff, act)?;
+            linear(&wd, db.addr(), m, up.addr(), ff, f(&q, r, e), e, 0)?;
+        }
+        b.add(xb.addr(), q.addr(), n * e)?;
+        // This layer's weights are freed at the end of the iteration: its kernels must be done by then.
+        b.sync()?;
+    }
+    get(b, &xb, x)
+}
+
 /// `out = w x` for `n` rows of x: on the GPU when there is one (the weight is uploaded for this call: each is used
 /// once an image), else `Tensor::matmul`.
 fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
@@ -799,31 +976,17 @@ fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
     assert!(x.len() == n * w.cols && out.len() == n * w.rows, "vision matmul: shape mismatch");
     static OFF: AtomicBool = AtomicBool::new(false);
     let done = on_gpu(&OFF, |b| {
-        // The GEMM takes columns in steps of 64; a weight with other widths (Qwen3-VL's ffn_down: 4304) goes up with
-        // zero columns added (BF16 and F32 as they are, other types as F32), x with them too.
-        let cols = w.cols.next_multiple_of(64);
-        let (gw, cols) = if w.cols % 64 == 0 { (b.upload(w)?, w.cols) } else if matches!(w.ty, GgmlType::BF16 | GgmlType::F32) {
-            let (rb, pb) = (w.data.len() / w.rows, w.data.len() / w.rows / w.cols * cols);
-            let mut raw = vec![0u8; w.rows * pb];
-            for (d, s) in raw.chunks_exact_mut(pb).zip(w.data.chunks_exact(rb)) { d[..rb].copy_from_slice(s); }
-            let buf = b.alloc(raw.len())?;
-            b.htod(&raw, &buf, 0)?;
-            (GpuTensor::new(w.ty, w.rows, cols, buf).with_scale(w.scale), cols)
-        } else {
-            let mut f = vec![0f32; w.rows * cols];
-            for (r, row) in f.chunks_exact_mut(cols).enumerate() { w.row(r, &mut row[..w.cols]); }
-            (GpuTensor::new(GgmlType::F32, w.rows, cols, put(b, &f)?), cols)
-        };
+        let (gw, cols) = upload_weight(b, w)?;
         let xb = if cols == w.cols { put(b, x)? } else {
             let mut p = vec![0f32; n * cols];
-            for (d, s) in p.chunks_exact_mut(cols).zip(x.chunks_exact(w.cols)) { d[..w.cols].copy_from_slice(s); }
+            p.par_chunks_mut(cols).zip(x.par_chunks_exact(w.cols)).for_each(|(d, s)| d[..w.cols].copy_from_slice(s));
             put(b, &p)?
         };
         let y = b.alloc(4 * out.len())?;
         b.gemm_dense(&gw, n, xb.addr(), cols, y.addr(), w.rows, 0)?;
         get(b, &y, out)
     });
-    if done.is_none() { w.matmul(x, n, out); }
+    if done.is_none() { w.matmul_tiled(x, n, out); }
 }
 
 /// Unmasked attention over `n` rows of `n_head` heads (`[n][n_head][d_head]`): on the GPU when there is one.
@@ -837,24 +1000,51 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: u
         get(b, &ob, &mut out)
     });
     if done.is_some() { return out; }
-    out.par_chunks_mut(n_head * d_head).enumerate().for_each(|(t, o)| {
-        let mut scores = vec![0f32; n];
-        for h in 0..n_head {
-            let qh = &q[t * n_head * d_head + h * d_head..t * n_head * d_head + (h + 1) * d_head];
-            for s in 0..n {
-                let kh = &k[s * n_head * d_head + h * d_head..s * n_head * d_head + (h + 1) * d_head];
-                scores[s] = crate::weights::dot(qh, kh) * scale;
-            }
-            ops::softmax(&mut scores);
-            // Token-outer: each V head row is read once, contiguously (the per-element sum order is unchanged).
-            let oh = &mut o[h * d_head..(h + 1) * d_head];
-            for s in 0..n {
-                let vh = &v[s * n_head * d_head + h * d_head..][..d_head];
-                for (a, b) in oh.iter_mut().zip(vh) { *a += scores[s] * b; }
+    attention_cpu(q, k, v, n, n_head, d_head, scale, &mut out);
+    out
+}
+
+/// Head-major tiled CPU attention: transposes Q/K to `[n_head][n][d_head]` and V to `[n_head][d_head][n]` so both
+/// `Q * K^T` and `S * V` run as contiguous register-blocked GEMMs instead of striding across all heads per token.
+fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], n: usize, n_head: usize, d_head: usize, scale: f32, out: &mut [f32]) {
+    let n_embd = n_head * d_head;
+    let hd = n * d_head;
+    let mut qh = vec![0f32; n_head * hd];
+    let mut kh = vec![0f32; n_head * hd];
+    let mut vht = vec![0f32; n_head * hd];
+    qh.par_chunks_mut(hd).zip(kh.par_chunks_mut(hd)).zip(vht.par_chunks_mut(hd)).enumerate().for_each(|(h, ((q_dst, k_dst), v_dst))| {
+        let off = h * d_head;
+        for t in 0..n {
+            let base = t * n_embd + off;
+            q_dst[t * d_head..(t + 1) * d_head].copy_from_slice(&q[base..base + d_head]);
+            k_dst[t * d_head..(t + 1) * d_head].copy_from_slice(&k[base..base + d_head]);
+            for d in 0..d_head {
+                v_dst[d * n + t] = v[base + d];
             }
         }
     });
-    out
+    // BQ = 16 keeps each thread's `BQ * n` score tile (~512 KB at n=8160) inside L2 cache.
+    const BQ: usize = 16;
+    let mut oh = vec![0f32; n_head * hd];
+    oh.par_chunks_mut(hd).enumerate().for_each(|(h, o_head)| {
+        let q_h = &qh[h * hd..(h + 1) * hd];
+        let k_h = &kh[h * hd..(h + 1) * hd];
+        let v_h = &vht[h * hd..(h + 1) * hd];
+        o_head.par_chunks_mut(BQ * d_head).enumerate().for_each_init(|| vec![0f32; BQ * n], |scores, (bi, o_blk)| {
+            let q0 = bi * BQ;
+            let bq = o_blk.len() / d_head;
+            let q_blk = &q_h[q0 * d_head..(q0 + bq) * d_head];
+            let s_blk = &mut scores[..bq * n];
+            crate::weights::sgemm_nt(q_blk, k_h, s_blk, bq, n, d_head, n, scale);
+            for qi in 0..bq { ops::softmax(&mut s_blk[qi * n..(qi + 1) * n]); }
+            crate::weights::sgemm_nt(s_blk, v_h, o_blk, bq, d_head, n, d_head, 1.0);
+        });
+    });
+    out.par_chunks_mut(n_embd).enumerate().for_each(|(t, dst)| {
+        for h in 0..n_head {
+            dst[h * d_head..(h + 1) * d_head].copy_from_slice(&oh[h * hd + t * d_head..h * hd + (t + 1) * d_head]);
+        }
+    });
 }
 
 /// Run the encoder for an image and return features plus the token grid (`nx, ny`).
@@ -865,3 +1055,63 @@ pub fn encode_image(projector: &VisionProjector, img: &Rgb) -> anyhow::Result<(V
     anyhow::ensure!(feats.len() == nx * ny, "encoder returned {} tokens, expected {}x{}", feats.len(), nx, ny);
     Ok((feats, nx, ny))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_oom_errors() {
+        assert!(is_oom_error(&anyhow::anyhow!("CUDA_ERROR_OUT_OF_MEMORY")));
+        assert!(is_oom_error(&anyhow::anyhow!("alloc failed: out of memory")));
+        assert!(is_oom_error(&anyhow::anyhow!("VK_ERROR_OUT_OF_DEVICE_MEMORY")));
+        assert!(!is_oom_error(&anyhow::anyhow!("vit_attn: head dim 256 not supported")));
+    }
+
+    #[test]
+    fn allocation_failures_discard_backend_for_retry() {
+        let off = AtomicBool::new(false);
+        let vk_oom = anyhow::Error::from(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).context("allocate buffer");
+        assert!(is_oom_error(&vk_oom));
+        for msg in ["memory allocation failed", "OOM", "allocation failed", "insufficient device memory", "device memory"] {
+            let mut backend = Some(());
+            gpu_failure(&mut backend, &off, &anyhow::anyhow!(msg));
+            assert!(backend.is_none() && !off.load(Relaxed), "{msg}");
+        }
+        let mut backend = Some(());
+        gpu_failure(&mut backend, &off, &anyhow::anyhow!("invalid device memory address"));
+        assert!(backend.is_some() && off.load(Relaxed));
+    }
+
+    #[test]
+    fn attention_cpu_matches_reference() {
+        let (n, n_head, d_head) = (73, 4, 72);
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let len = n * n_head * d_head;
+        let q: Vec<f32> = (0..len).map(|i| ((i * 17 + 3) % 97) as f32 * 0.01 - 0.5).collect();
+        let k: Vec<f32> = (0..len).map(|i| ((i * 31 + 7) % 89) as f32 * 0.01 - 0.4).collect();
+        let v: Vec<f32> = (0..len).map(|i| ((i * 13 + 5) % 83) as f32 * 0.01 - 0.3).collect();
+        let mut got = vec![0f32; len];
+        attention_cpu(&q, &k, &v, n, n_head, d_head, scale, &mut got);
+        let mut expected = vec![0f32; len];
+        let mut scores = vec![0f32; n];
+        for t in 0..n {
+            for h in 0..n_head {
+                let qh = &q[t * n_head * d_head + h * d_head..][..d_head];
+                for s in 0..n {
+                    let kh = &k[s * n_head * d_head + h * d_head..][..d_head];
+                    scores[s] = crate::weights::dot(qh, kh) * scale;
+                }
+                ops::softmax(&mut scores);
+                let oh = &mut expected[t * n_head * d_head + h * d_head..][..d_head];
+                for s in 0..n {
+                    let vh = &v[s * n_head * d_head + h * d_head..][..d_head];
+                    for (a, b) in oh.iter_mut().zip(vh) { *a += scores[s] * b; }
+                }
+            }
+        }
+        let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max_err < 1e-5, "max_err = {max_err}");
+    }
+}
+

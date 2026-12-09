@@ -1,95 +1,174 @@
-# RustingStrata for PS5 Linux
+# RustingStrata
 
-A fork of [RustingStrata](https://github.com/RustingStudio/RustingStrata), Vasyl Trefilov's Rust inference engine for GGUF models, with a Vulkan profile for the PlayStation 5. This fork's serving baseline is **R15-Final** (`4f78592`, engine version 1.4.1) plus the Qwen serving-cache fixes in `99210bf` and `ee03a54`.
+This integration branch is for Qwen4 validation on PS5. See the
+[PS5 evaluation plan](docs/PS5-QWEN4-EVALUATION.md) for the test baseline,
+memory constraints and status of the PS5-specific paths.
 
-The validated configuration serves **Qwen3.6-35B-A3B UD-Q2_K_XL at 65,536 tokens with all 10,240 experts resident** on one PS5. It uses RADV on AMD GFX1013, a six-thread CPU configuration, Q8 KV, a prefill chunk of 512 and a 1,024 MiB expert pool cap. MTP is disabled. The GPU and CPU share physical memory, and the PS5 profile accounts for the driver-reported local and GTT heap budgets separately.
+[![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 
-## Physical results on PS5
+RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
+that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
+step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
-### Qwen 35B at 8K, 32K and 64K
+Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Recursive Flint, Gemma 4,
+DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
+types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
-R15-Final measured these rates on one console, with strict full residency and the same GGUF and binary across the arms. A uses R11 IQ32 with the R12 tile disabled. B adds R12 IQINT64. Each range spans the prose, holdout and corpus workloads at the indicated depth. Decode uses 32 prescribed tokens.
+Version 1.8.1.
 
-| Context | Prompt tokens | A prefill / decode (tok/s) | B prefill / decode (tok/s) | IQINT64 decision |
-|---|---:|---:|---:|---|
-| 8K | 7,680 | 391.50–413.45 / 101.40–101.90 | 435.15–451.65 / 99.40–100.95 | PASS on all three workloads |
-| 32K | 32,256 | 236.00–242.40 / 83.30–83.85 | 250.45–255.30 / 83.35–83.85 | NO_ROI under the paired acceptance gates |
-| 64K | 65,024 | 152.40–155.35 / 67.15–67.60 | 158.50–160.50 / 67.05–67.65 | NO_ROI under the paired acceptance gates |
+## Numbers
 
-The quality gates confirmed full FP32 logit identity, cross-validated greedy predictions and identical natural generation at all three depths. The 1,024 MiB cap held full residency in two independent 64K capacity loads and in the deep controls. The 2,048 MiB cap was rejected twice at 64K, and the 512 MiB cap passed one of two attempts. Acceptance requires a 3% gain in the aggregate score and in each paired comparison. The 64K serving preset below uses A.
+Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same
+file. Neither file fits in VRAM.
 
-The physical results come from `R15-Final-Report.7z`, notably its R12 benchmark, quality and natural summaries and its residency logs. The [R15-Final procedure](docs/PS5-R15-FINAL-AGENT.md) specifies the commands and acceptance gates. The older R1 results remain in [the original PS5 measurements](docs/PS5.md), and the separate [R11 IQ32 comparison](docs/validation-r12/physical-r11-results.md) records the improvement against its own control. These runs used different controls and workloads.
+| | RustingStrata | llama.cpp |
+|---|---|---|
+| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | **80.5 tok/s** | 64.4 |
+| UD-Q5_K_M, prefill of a 4K prompt | **1530 tok/s** | 1118-1122 |
+| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | **113.4 tok/s** | 66.5 |
+| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
 
-### Packed Q8 attention at 64K
+### Many users at once
 
-The serving preset selects R5 at 1,024 threads. In a separate physical A/B/B/A comparison at 65,024 prompt tokens with all experts resident, it raised prefill from **152.5 to 164.85 tok/s (+8.10%)**, saving about 32 seconds. Fixed decode stayed near 63 tok/s and all four full FP32 output dumps matched byte for byte. [Configuration, per-arm results and hashes](docs/PS5-R5-PACKED-Q8-64K.md).
+`serve --parallel N` decodes the requests together in one batched forward (CUDA). The table is total decode tok/s on
+the same machine. The load script is `tools/loadtest.py`: N streamed chats at once, 128 reply tokens each, greedy.
 
-### Serving and prompt reuse
+| Clients | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
+|---:|---:|---:|---:|
+| 1 | 91.3 | 36.7 | 49.0 |
+| 4 | 228.1 | 139.9 | 88.9 |
+| 16 | 799.0 | 520.1 | 100.7 |
+| 64 | 1698 | 1688-1765 | 129.3 |
 
-The Qwen XML template keeps the changing ReopGo conversation handoff outside the stable system and tool block. The backend parks that block's KV and recurrent state within the host cache budget when switching between prompts. Exact token-prefix matching governs reuse.
+- vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
+- The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
+- The MoE column moves by about 30% between runs on this machine.
 
-In a separate physical A/B with 21 chat tools, 23 mission tools and a new summary each turn, the first chat and mission requests paid cold prefill in both builds. The eight generated tokens matched across all six greedy requests.
+The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Transition | Previous build | Patched build |
-|---|---:|---:|
-| Return to chat, 9,348 input tokens | 0 cached, 23.60 s | 9,306 cached, 0.72 s |
-| Return to mission, 14,866 input tokens | 0 cached, 41.95 s | 14,824 cached, 0.77 s |
+## Install
 
-These are wall times for synthetic non-streaming API requests on the console. Actual agent latency also depends on the prompt and tool catalogue, cache pressure and the number of tokens generated. Configuring a 64K window reserves capacity. Each request prefills the uncached tokens it actually supplies.
-
-## Build and serve on PS5
-
-Build as your normal Linux user. The PS5 build uses Rust/Cargo, `glslc` and `spirv-val`, targets `znver2` and defaults to fat LTO. The user needs access to the Vulkan render device. One validated setup used Linux 7.3.3, RADV and `amdgpu.gttsize=12888`. Available memory and heap limits vary with the system and the active workload.
-
-```sh
-git clone https://github.com/frudas24/RustingStrata-PS5.git
-cd RustingStrata-PS5
-bash tools/ps5/diagnose.sh
-PS5_R2_BUILD=1 PS5_LTO=fat bash tools/ps5/build.sh
+```powershell
+# Windows: installs to %LOCALAPPDATA%\Programs\RustingStrata, adds it to PATH, makes a Start menu entry
+irm https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.ps1 | iex
 ```
 
-Set `MODEL` to the absolute path of `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`. This recipe starts the service on loopback by default and uses the sampling settings exercised in the ReopGo Snake trial. Those settings are a starting point for coding. The physical throughput measurements above use their own fixed-work or greedy contract.
+```bash
+# Linux x86_64: installs to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.sh | sh
 
-```sh
-MODEL='/absolute/path/to/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf'
+# Arch Linux (AUR)
+yay -S rustingstrata-bin
 
-STRATA_PS5=1 STRATA_PS5_GTT=1 STRATA_PS5_DIRECT=1 STRATA_PS5_ZERO_COPY=0 \
-STRATA_PS5_SCHED=off STRATA_PS5_GEMV_WG=256 STRATA_PS5_SMALL_GEMM=0 STRATA_PS5_ATTN_WG=1024 \
-STRATA_VK_NO_COOP=1 STRATA_PS5_HOST_RESERVE_MB=1536 STRATA_VK_ATTN_BUDGET=16777216 \
-STRATA_PREFILL_PROTECT=0 STRATA_PS5_R11_IQ32=1 STRATA_PS5_R12_IQ_INT_TILE=0 \
-STRATA_PS5_R13_LUT=off STRATA_PS5_R14_DENSE_TILE=0 \
-STRATA_PS5_R15_RESIDENCY=full STRATA_PS5_R15_POOL_MB=1024 RAYON_NUM_THREADS=6 \
-bash tools/ps5/run.sh serve --model "$MODEL" --alias qwen35b-ps5 \
-  --addr 127.0.0.1:18089 --ctx 65536 --kv q8 --threads 6 --chunk 512 \
-  --short 32 --mtp 0 --parallel 1 --fixed-experts --cache-ram 256 \
-  --temp 0.1 --top-p 0.95 --top-k 30 --think true --preserve-thinking true
+# From source (Rust 2024 edition; on Windows install the Visual Studio C++ Build Tools first)
+cargo build --release    # the binary is target/release/rustingstrata
 ```
 
-Use `http://127.0.0.1:18089/v1` and model alias `qwen35b-ps5` from an OpenAI-compatible client. For a LAN client, bind to a LAN address or `0.0.0.0:18089` and configure `STRATA_API_KEY`, or list the PS5's IP or hostname with `--allowed-hosts` for unauthenticated use on a trusted LAN. Values supplied explicitly in a request override the server's sampling defaults.
+Binaries are also on the [releases page](https://github.com/RustingStudio/RustingStrata/releases).
 
-Check the startup log for `resident experts 10240/10240` and the request log for `cached` tokens. Strict FULL rejects a load that cannot meet the residency contract. Start at `--ctx 8192` when evaluating a console with less memory available. The explicit chunk, short threshold and MTP flags in this recipe override model calibration.
+`rustingstrata update` replaces the binary with the newest release. `rustingstrata update --check` only says whether
+one is out, and `serve` prints a line at start when one is. A binary from a package manager (the AUR package) is
+updated with that package manager.
 
-## Research status
+### GPU requirements
 
-| Mechanism | Status on the PS5 |
+`--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
+
+| Backend | Needs |
 |---|---|
-| R11 routed IQ32 | Physically validated and enabled in the serving preset |
-| R12 IQINT64 | Validated under strict residency. The 8K campaign passed its speed gates. The 32K and 64K campaigns did not. |
-| R13 LDS and R14 dense tiles | Experimental and disabled in the preset. All six R14 dense candidates missed the scored performance gates in the physical campaign. |
-| R15 FULL and forced MAILBOX | Bitwise FP32 identity observed at 8K and 64K with identical placement and all experts resident. |
-| R15 PARTIAL | With 9,210 of 10,240 experts resident, a numerical difference appeared at the first decode step after identical post-prefill logits. Argmax stayed equal in the measured runs. |
-| R3 file-backed import and R4 hybrid scheduler | Quarantined research paths. |
+| CUDA | An NVIDIA driver with the CUDA NVRTC library. Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
+| Vulkan | A Vulkan 1.3 driver with shaderFloat64, int8/16/64 and subgroup size 32 or a fixed 64. |
+| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
 
-Run the matching gates from the version documents when changing the build, driver, model or runtime settings. Use a separate output directory per attempt. A toolchain check or a synthetic parity pass covers its tested scope. Model quality and throughput require physical runs with the target workload.
+- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
+  use.
+- CUDA 13 dropped Volta, so a V100 needs the 12.x toolkit. Pascal and older cards use Vulkan.
+- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
+  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
+- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
+- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
 
-## Documentation
+Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
 
-- [PS5 version history](docs/PS5-VERSIONS.md) and [hardware and R1 baseline](docs/PS5.md)
-- [R14 Launch2](docs/PS5-R14-LAUNCH2.md), [R14U1 serving](docs/PS5-R14U1.md) and [R15-Final](docs/PS5-R15-FINAL.md)
-- [R15-Final physical validation procedure](docs/PS5-R15-FINAL-AGENT.md)
-- [Model and format support](docs/MODELS.md), [CLI and APIs](docs/USAGE.md), [hosting](docs/HOSTING.md) and [calibration](docs/CALIBRATION.md)
-- [Upstream RustingStrata](https://github.com/RustingStudio/RustingStrata) for desktop installation, hardware support and desktop benchmarks
+### Uninstall
+
+Delete the binary and the data folders. The models folder can be large: keep it if other tools use the files.
+
+```bash
+rm ~/.local/bin/rustingstrata           # AUR: yay -R rustingstrata-bin
+rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
+rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
+```
+
+Windows (PowerShell):
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
+Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
+$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
+[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
+```
+
+`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them. Models
+that the chat page found in the Hugging Face or llama.cpp cache stay there.
+
+## Quick start
+
+Run `rustingstrata` with no arguments, or double-click `rustingstrata.exe` on Windows. It starts a server on
+http://127.0.0.1:8080 and opens the chat page. The chat page downloads models from Hugging Face and switches between
+the models in your models folder.
+
+Any app that takes an OpenAI-compatible address can use `http://127.0.0.1:8080/v1` (Open WebUI, Jan, SillyTavern,
+code editors).
+
+`rustingstrata interface` asks a few questions in the terminal, prints the command they make and runs it.
+
+With flags:
+
+```bash
+M=path/to/model.gguf
+
+rustingstrata serve --gpu --open               # the chat page; it downloads models
+rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
+rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
+rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
+rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
+rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
+rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
+rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
+```
+
+Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
+usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
+
+## Docs
+
+- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
+- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
+- [HOSTING.md](docs/HOSTING.md): running a server for other people.
+- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
+- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
+  [benchmark history](docs/README.md#benchmark-history).
+- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
+  AMD notes, the HIP backend.
+- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
+- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+
+## Development
+
+```bash
+cargo build --release
+cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
+python -I tools/parity.py $M --extra "--gpu" --tag gpu   # agreement with llama.cpp (needs llama-server once)
+```
+
+CI only builds, so run the tests before a pull request.
+
+The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
+and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
 
 ## License
 
-Original RustingStrata by Vasyl Trefilov. This fork is distributed under the [RustingStrata License 1.0](LICENSE.md).
+RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
+including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
+You may not sell RustingStrata itself.

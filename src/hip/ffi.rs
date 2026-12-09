@@ -3,8 +3,8 @@
 
 use anyhow::{Context, bail};
 use libloading::Library;
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub type Stream = *mut c_void;
@@ -24,6 +24,10 @@ pub const MEMCPY_D2H: c_int = 2;
 pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
+pub const HOST_REGISTER_PORTABLE: u32 = 1;
+/// `hipHostRegisterMapped` (bit 1): the pages get a device address `hipHostGetDevicePointer` returns.
+pub const HOST_REGISTER_MAPPED: u32 = 2;
+pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;
 pub const STREAM_NON_BLOCKING: u32 = 1;
 pub const CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
@@ -31,6 +35,8 @@ pub const ATTR_MAX_DYNAMIC_SHARED: c_int = 8;
 pub const ATTR_SHARED_PER_BLOCK_OPTIN: c_int = 75;
 pub const ATTR_SHARED_PER_BLOCK: c_int = 74;
 pub const ATTR_WARP_SIZE: c_int = 87;
+/// `hipDeviceAttributeMultiprocessorCount`: compute units, or half of them in WGP mode.
+pub const ATTR_MULTIPROCESSOR_COUNT: c_int = 63;
 
 /// Room for `hipDeviceProp_t`, which `hipGetDeviceProperties` writes whole. ROCm 7's `hipDeviceProp_tR0600` is 1472
 /// bytes; the size is not exported and changes between versions, so the buffer leaves ample room for a larger one.
@@ -54,18 +60,162 @@ fn find_gfx(bytes: &[u8]) -> Option<String> {
 fn candidates(vars: Option<PathBuf>, default_suffix: &[&str]) -> Vec<PathBuf> {
     if let Some(p) = vars { return vec![p]; }
     let mut v: Vec<PathBuf> = Vec::new();
-    for s in default_suffix { v.push(PathBuf::from(s)); }
-    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain).
-    for root in ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"] {
-        for s in default_suffix { v.push(PathBuf::from(root).join(s)); }
+    // Linux: the loader path first. Windows: the HIP SDK folder first, so a DLL of the same name in the current
+    // folder or on PATH is not picked over it.
+    if !cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
+    // A ROCm install that is not on the loader path (`/opt/rocm` may be a symlink chain). On Windows the HIP SDK sets
+    // HIP_PATH and keeps the DLLs in its bin folder, which is usually not on PATH.
+    let roots: Vec<PathBuf> = if cfg!(windows) {
+        std::env::var_os("HIP_PATH").map(|p| PathBuf::from(p).join("bin")).into_iter().collect()
+    } else {
+        ["/opt/rocm/lib", "/opt/rocm/core-10.1/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib"].map(PathBuf::from).into()
+    };
+    for root in roots {
+        for s in default_suffix { v.push(root.join(s)); }
     }
+    if cfg!(windows) { for s in default_suffix { v.push(PathBuf::from(s)); } }
     v
+}
+
+/// Loads a library. On Windows a full path also resolves the DLLs it needs (comgr, the builtins) from its own folder.
+unsafe fn load(path: &Path) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    if path.is_absolute() {
+        use libloading::os::windows as w;
+        return unsafe { w::Library::load_with_flags(path, w::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | w::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.map(Into::into);
+    }
+    unsafe { Library::new(path) }
+}
+
+/// The runtime's file names: the Windows HIP SDK names its DLLs by version (amdhip64_7.dll, hiprtc0702.dll).
+const HIP_NAMES: &[&str] = if cfg!(windows) { &["amdhip64_7.dll", "amdhip64_6.dll"] }
+    else { &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"] };
+const HIPRTC_NAMES: &[&str] = if cfg!(windows) {
+    &["hiprtc0702.dll", "hiprtc0701.dll", "hiprtc0700.dll", "hiprtc0605.dll", "hiprtc0604.dll", "hiprtc0603.dll", "hiprtc0602.dll", "hiprtc0601.dll"]
+} else { &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"] };
+
+pub const BLAS_OP_N: c_int = 111;
+pub const BLAS_OP_T: c_int = 112;
+pub const BLAS_R_16F: c_int = 150;
+pub const BLAS_R_32F: c_int = 151;
+pub const BLAS_COMPUTE_32F: c_int = BLAS_R_32F;
+pub const BLAS_GEMM_DEFAULT: c_int = 160;
+pub const BLAS_V2_R_16F: c_int = 2;
+pub const BLAS_V2_COMPUTE_32F: c_int = 2;
+
+type GemmBatchedEx = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void,
+                                         c_int, c_int, c_longlong, *const c_void, c_int, c_int, c_longlong, *const c_void,
+                                         *mut c_void, c_int, c_int, c_longlong, c_int, c_int, c_int) -> c_int;
+
+type GemmEx = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void,
+                                   c_int, c_int, *const c_void, c_int, c_int, *const c_void, *mut c_void, c_int,
+                                   c_int, c_int, c_int) -> c_int;
+
+pub struct Blas {
+    handle: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    set_stream: unsafe extern "C" fn(*mut c_void, Stream) -> c_int,
+    gemm_ex: GemmEx,
+    gemm_ex_v2: Option<GemmEx>,
+    pub gemm_batched: Option<GemmBatchedEx>,
+    _lib: &'static Library,
+}
+
+impl Drop for Blas {
+    fn drop(&mut self) { if !self.handle.is_null() { unsafe { (self.destroy)(self.handle) }; } }
+}
+
+impl Blas {
+    pub fn open() -> anyhow::Result<Blas> {
+        let want = candidates(std::env::var_os("STRATA_HIPBLAS_LIB").map(Into::into),
+                              &["hipblas.dll", "libhipblas.so", "libhipblas.so.7", "libhipblas.so.6"]);
+        let mut tried = Vec::new();
+        for path in &want {
+            let lib = match unsafe { load(path) } {
+                Ok(l) => l,
+                Err(e) => { tried.push(format!("{}: not loadable ({e})", path.display())); continue }
+            };
+            unsafe {
+                let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int = match Self::sym(&lib, "hipblasCreate") {
+                    Some(f) => f,
+                    None => { tried.push(format!("{}: no hipblasCreate", path.display())); continue }
+                };
+                let Some(set_stream) = Self::sym::<unsafe extern "C" fn(*mut c_void, Stream) -> c_int>(&lib, "hipblasSetStream") else {
+                    tried.push(format!("{}: no hipblasSetStream", path.display())); continue
+                };
+                let Some(gemm_ex) = Self::sym::<GemmEx>(&lib, "hipblasGemmEx") else {
+                    tried.push(format!("{}: no hipblasGemmEx", path.display())); continue
+                };
+                let Some(destroy) = Self::sym::<unsafe extern "C" fn(*mut c_void) -> c_int>(&lib, "hipblasDestroy") else {
+                    tried.push(format!("{}: no hipblasDestroy", path.display())); continue
+                };
+                let mut handle: *mut c_void = std::ptr::null_mut();
+                if create(&mut handle) != 0 || handle.is_null() {
+                    tried.push(format!("{}: hipblasCreate failed", path.display())); continue
+                }
+                let gemm_ex_v2 = Self::sym::<GemmEx>(&lib, "hipblasGemmEx_v2");
+                let gemm_batched = Self::sym::<GemmBatchedEx>(&lib, "hipblasGemmStridedBatchedEx_v2");
+                return Ok(Blas { handle, destroy, set_stream, gemm_ex, gemm_ex_v2, gemm_batched, _lib: Box::leak(Box::new(lib)) });
+            }
+        }
+        Err(anyhow::anyhow!("no hipblas: {}", tried.join(", "))).context("hipblas init")
+    }
+
+    pub fn set_stream(&self, stream: Stream) -> anyhow::Result<()> {
+        let r = unsafe { (self.set_stream)(self.handle, stream) };
+        if r != 0 { anyhow::bail!("hipblasSetStream: {r}") }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ex_f16_f32(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
+                           a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
+        let r = unsafe { (self.gemm_ex)(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
+                                        &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_R_16F, lda as c_int,
+                                        b as *const c_void, BLAS_R_16F, ldb as c_int,
+                                        &beta as *const f32 as *const c_void, c as *mut c_void, BLAS_R_32F, ldc as c_int,
+                                        BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) };
+        if r != 0 { anyhow::bail!("hipblasGemmEx({m}x{n}x{k}): status {r}") }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_ex_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, alpha: f32,
+                           a: u64, lda: usize, b: u64, ldb: usize, beta: f32, c: u64, ldc: usize) -> anyhow::Result<()> {
+        let Some(f) = self.gemm_ex_v2 else { anyhow::bail!("hipblasGemmEx_v2 is not exported") };
+        let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
+                                           &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int,
+                                           b as *const c_void, BLAS_V2_R_16F, ldb as c_int,
+                                           &beta as *const f32 as *const c_void, c as *mut c_void, BLAS_V2_R_16F, ldc as c_int,
+                                           BLAS_V2_COMPUTE_32F, BLAS_GEMM_DEFAULT) };
+        if r != 0 { anyhow::bail!("hipblasGemmEx_v2({m}x{n}x{k}): status {r}") }
+        Ok(())
+    }
+
+    pub fn gemm_batched_f16_f16(&self, transa: c_int, transb: c_int, m: usize, n: usize, k: usize, a: u64, lda: usize, sa: i64,
+                                b: u64, ldb: usize, sb: i64, c: u64, ldc: usize, sc: i64, batch: usize) -> anyhow::Result<()> {
+        let Some(f) = self.gemm_batched else { anyhow::bail!("hipblasGemmStridedBatchedEx_v2 is not exported") };
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        let r = unsafe { f(self.handle, transa, transb, m as c_int, n as c_int, k as c_int,
+                           &alpha as *const f32 as *const c_void, a as *const c_void, BLAS_V2_R_16F, lda as c_int, sa as c_longlong,
+                           b as *const c_void, BLAS_V2_R_16F, ldb as c_int, sb as c_longlong,
+                           &beta as *const f32 as *const c_void, c as *mut c_void, BLAS_V2_R_16F, ldc as c_int, sc as c_longlong,
+                           batch as c_int, BLAS_V2_COMPUTE_32F, BLAS_GEMM_DEFAULT) };
+        if r != 0 { anyhow::bail!("hipblasGemmStridedBatchedEx_v2({m}x{n}x{k} x {batch}): status {r}") }
+        Ok(())
+    }
+
+    unsafe fn sym<T: Copy>(lib: &Library, name: &str) -> Option<T> {
+        let s = unsafe { lib.get::<T>(format!("{name}\0").as_bytes()).ok() }?;
+        Some(*s)
+    }
 }
 
 pub struct Hip {
     pub init: unsafe extern "C" fn(c_int) -> c_int,
     pub device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
     pub set_device: unsafe extern "C" fn(c_int) -> c_int,
+    pub set_device_flags: unsafe extern "C" fn(std::ffi::c_uint) -> c_int,
     pub device_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
     pub device_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
     pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
@@ -87,9 +237,12 @@ pub struct Hip {
     pub event_record: unsafe extern "C" fn(Event, Stream) -> c_int,
     pub event_sync: unsafe extern "C" fn(Event) -> c_int,
     pub event_destroy: unsafe extern "C" fn(Event) -> c_int,
+    pub stream_wait_event: unsafe extern "C" fn(Stream, Event, u32) -> c_int,
     pub host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> c_int,
     pub host_free: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub host_device_ptr: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u32) -> c_int,
+    pub host_register: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int,
+    pub host_unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub module_load: unsafe extern "C" fn(*mut Module, *const c_void) -> c_int,
     pub function: unsafe extern "C" fn(*mut Func, Module, *const c_char) -> c_int,
     pub launch: unsafe extern "C" fn(Func, u32, u32, u32, u32, u32, u32, u32, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int,
@@ -101,11 +254,10 @@ pub struct Hip {
 impl Hip {
     /// The runtime, or an error naming what was missing. "HIP init" lets `backend::open` fall back to Vulkan.
     pub fn open() -> anyhow::Result<Hip> {
-        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into),
-                              &["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"]);
+        let want = candidates(std::env::var_os("STRATA_HIP").map(Into::into), HIP_NAMES);
         let mut tried = Vec::new();
         for path in &want {
-            if let Ok(lib) = unsafe { Library::new(path) } {
+            if let Ok(lib) = unsafe { load(path) } {
                 if let Some(h) = unsafe { Self::bind(lib) } { return Ok(h); }
                 tried.push(format!("{}: missing symbols", path.display()));
             } else {
@@ -126,6 +278,7 @@ impl Hip {
             init: g!("hipInit"),
             device_count: g!("hipGetDeviceCount"),
             set_device: g!("hipSetDevice"),
+            set_device_flags: g!("hipSetDeviceFlags"),
             device_name: g!("hipDeviceGetName"),
             device_attribute: g!("hipDeviceGetAttribute"),
             mem_get_info: g!("hipMemGetInfo"),
@@ -147,9 +300,12 @@ impl Hip {
             event_record: g!("hipEventRecord"),
             event_sync: g!("hipEventSynchronize"),
             event_destroy: g!("hipEventDestroy"),
+            stream_wait_event: g!("hipStreamWaitEvent"),
             host_malloc: g!("hipHostMalloc"),
             host_free: g!("hipHostFree"),
             host_device_ptr: g!("hipHostGetDevicePointer"),
+            host_register: g!("hipHostRegister"),
+            host_unregister: g!("hipHostUnregister"),
             module_load: g!("hipModuleLoadData"),
             function: g!("hipModuleGetFunction"),
             launch: g!("hipModuleLaunchKernel"),
@@ -191,6 +347,14 @@ impl Hip {
         find_gfx(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), PROP_BUF) })
     }
 
+    /// The device's PCI address as sysfs names it ("0000:0c:00.0"), or None when the runtime does not give it.
+    pub fn pci_bus_id(&self, device: c_int) -> Option<String> {
+        let f: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int = unsafe { Self::sym(&self._lib, "hipDeviceGetPCIBusId") }?;
+        let mut buf = [0 as c_char; 64];
+        if unsafe { f(buf.as_mut_ptr(), 64, device) } != HIP_SUCCESS { return None }
+        Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().to_lowercase())
+    }
+
     pub fn device_name(&self, device: c_int) -> String {
         let mut buf = [0 as c_char; 256];
         let r = unsafe { (self.device_name)(buf.as_mut_ptr(), 256, device) };
@@ -226,11 +390,10 @@ impl Rtc {
     pub fn get() -> Result<&'static Rtc, &'static str> { RTC.get_or_init(Self::open).as_ref().map_err(|e| e.as_str()) }
 
     fn open() -> Result<Rtc, String> {
-        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into),
-                              &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"]);
+        let want = candidates(std::env::var_os("STRATA_HIPRTC").map(Into::into), HIPRTC_NAMES);
         let mut tried = Vec::new();
         for path in &want {
-            let lib = match unsafe { Library::new(path) } {
+            let lib = match unsafe { load(path) } {
                 Ok(l) => l,
                 Err(e) => { tried.push(format!("{}: not loadable ({e})", path.display())); continue }
             };
@@ -300,6 +463,9 @@ impl Rtc {
             std::ffi::CString::new("-O3")?,
             std::ffi::CString::new("--std=c++17")?,
         ];
+        if arch.starts_with("gfx10") {
+            opts.push(std::ffi::CString::new("-mno-wavefrontsize64")?);
+        }
         for dir in self.include_dirs() { opts.push(std::ffi::CString::new(format!("-I{}", dir.display()))?); }
         for e in extra { opts.push(std::ffi::CString::new(*e)?); }
         let ptrs: Vec<*const c_char> = opts.iter().map(|o| o.as_ptr()).collect();

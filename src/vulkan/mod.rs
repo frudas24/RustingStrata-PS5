@@ -12,35 +12,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod preflight;
 pub mod spv_smem;
-mod ps5_r2;
-mod ps5_r3;
-mod ps5_r5;
-
-/// A rejected live heap budget, distinct from a driver or synchronization failure.
-#[derive(Debug)]
-pub(crate) struct Ps5HeapBudgetExceeded { heap: usize, required: u64, room: u64 }
-impl std::fmt::Display for Ps5HeapBudgetExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PS5 heap {}: need {} MiB, budget {} MiB", self.heap, self.required >> 20, self.room >> 20)
-    }
-}
-impl std::error::Error for Ps5HeapBudgetExceeded {}
-
-// Diagnostic only: no clock reads, allocation logs or extra synchronization when off.
-fn r13_mem_trace() -> bool {
-    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLE.get_or_init(|| std::env::var("STRATA_PS5_R13_MEM_TRACE").as_deref() == Ok("1"))
-}
-fn r13_quant_trace() -> bool {
-    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLE.get_or_init(|| std::env::var("STRATA_PS5_R13_QUANT_TRACE").as_deref() == Ok("1"))
-}
-// Callers retain the existing mapping, range and synchronization contracts.
-unsafe fn r13_host_copy(src: *const u8, dst: *mut u8, bytes: usize, role: &str) {
-    let start = r13_mem_trace().then(std::time::Instant::now);
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
-    if let Some(t) = start { eprintln!("r13_mem_copy,{role},bytes={bytes},ns={}", t.elapsed().as_nanos()); }
-}
 
 /// Host-visible buffer that host copies go through, in chunks of this size.
 const STAGING: usize = 64 << 20;
@@ -53,21 +24,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("attn_merge", include_bytes!(concat!(env!("OUT_DIR"), "/attn_merge_r7.spv"))),
-    #[cfg(not(feature = "ps5-r2"))]
     ("attn_merge", include_bytes!("spv/attn_merge.spv")),
     ("attn_prefill_64", include_bytes!("spv/attn_prefill_64.spv")),
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("attn_prefill_ps5_256", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_256.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("attn_prefill_ps5_512", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_512.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("attn_prefill_ps5_1024", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_1024.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("attn_prefill_ps5_select", include_bytes!(concat!(env!("OUT_DIR"), "/attn_prefill_ps5_select.spv"))),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
@@ -79,8 +39,6 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("gemm_f_dp_ps5_iq32", include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f_dp_ps5_iq32.spv"))),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
@@ -92,30 +50,6 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("gemv_q_ps5_64", include_bytes!(concat!(env!("OUT_DIR"), "/gemv_q_ps5_64.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemv_q_ps5_128", include_bytes!(concat!(env!("OUT_DIR"), "/gemv_q_ps5_128.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("moe_gemv_q_ps5_64", include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_q_ps5_64.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("moe_gemv_q_ps5_128", include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_q_ps5_128.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_iq32", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_iq32.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_iq64", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_iq64.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemm_f_dp_ps5_iq32_lut", include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f_dp_ps5_iq32_lut.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_lut", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_lut.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_iq32_lut", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_iq32_lut.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_iq64_lut", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_iq64_lut.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_64", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_64.spv"))),
-    #[cfg(feature = "ps5-r2")]
-    ("gemmi_dp_ps5_32", include_bytes!(concat!(env!("OUT_DIR"), "/gemmi_dp_ps5_32.spv"))),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -125,6 +59,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
+    ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
+    ("vit_norm", include_bytes!("spv/vit_norm.spv")),
+    ("vit_bias", include_bytes!("spv/vit_bias.spv")),
+    ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
@@ -139,13 +77,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_down_combine", include_bytes!("spv/moe_down_combine.spv")),
     ("moe_combine_seq", include_bytes!("spv/moe_combine_seq.spv")),
     ("moe_gemv_f", include_bytes!("spv/moe_gemv_f.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("moe_gemv_q", include_bytes!(concat!(env!("OUT_DIR"), "/moe_gemv_q_audit.spv"))),
-    #[cfg(not(feature = "ps5-r2"))]
     ("moe_gemv_q", include_bytes!("spv/moe_gemv_q.spv")),
-    #[cfg(feature = "ps5-r2")]
-    ("moe_route", include_bytes!(concat!(env!("OUT_DIR"), "/moe_route_r7.spv"))),
-    #[cfg(not(feature = "ps5-r2"))]
     ("moe_route", include_bytes!("spv/moe_route.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate.spv")),
     ("ple_conv", include_bytes!("spv/ple_conv.spv")),
@@ -163,6 +95,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
+    ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
 ];
@@ -210,8 +143,6 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 /// Memory types to allocate from, in order of preference (`Inner::buffer`). Flags: 1 device-local, 2 host-visible,
 /// 4 host-coherent, 8 host-cached.
 const DEVICE: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(1)];
-// Fresh immutable weights only: device local, host visible and coherent; no AMD uncached flags.
-const MAPPED_DEVICE: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(15), vk::MemoryPropertyFlags::from_raw(7)];
 /// Host memory: cached if possible, as CUDA's pinned memory (host reads of uncached memory are slow).
 const HOST: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 /// Device memory the host maps through the PCIe BAR, for the CPU expert mailbox. A kernel polling host memory for the
@@ -250,33 +181,25 @@ struct Inner {
     budget: bool,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
-    ps5: bool,
-    r2: ps5_r2::Kernels,
-    r3: Option<ps5_r3::HostImport>,
-    ps5_gtt: bool,
-    ps5_direct: bool,
-    ps5_host_reserve: u64,
-    ps5_upload_bytes: [std::sync::atomic::AtomicU64; 2],
-    // R6 records only first actual dispatch/allocation per class, never pipeline creation.
-    r6_trace: bool,
-    r6_seen: std::sync::atomic::AtomicU32,
-    r14_trace: bool,
-    r14_seen: std::sync::atomic::AtomicU32,
     /// AMD RDNA3 / RDNA3.5 (gfx11xx) or iGPU whose small L2 cache hurts from next-layer MoE prefetch.
     gfx11: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
+    /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
+    /// NaN from it on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
+    gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
-    r5: ps5_r5::Attention,
-    r5_logged: std::sync::atomic::AtomicBool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
+    /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
+    /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
+    dp4: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
     amd_coherent: bool,
     /// An AMD GPU without it: the CPU expert mailbox cannot work (the GPU caches it), so a timeout names the fix.
@@ -293,11 +216,8 @@ struct Inner {
     /// `maxComputeSharedMemorySize` of the device (or STRATA_VK_SMEM_LIMIT, a test hook): no pipeline may need more
     /// `Workgroup` bytes than this (`Vk::pipeline`), or the driver accepts it and faults at dispatch (Xid 13 on Volta).
     smem_limit: u32,
-    max_dispatch: [u32; 3],
     /// Nanoseconds per GPU timestamp tick (`VkPhysicalDeviceLimits::timestampPeriod`).
     ts_period: f32,
-    r7_trace: bool,
-    r7_commands: R7Commands,
     /// STRATA_VK_STATS: print the driver's statistics (registers, ...) of each pipeline as it is created.
     stats: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
@@ -382,68 +302,21 @@ struct State {
     step_pos: Option<(u64, usize)>,
 }
 
-#[derive(Default)]
-struct R7Commands {
-    dispatch: std::sync::atomic::AtomicU64,
-    barrier: std::sync::atomic::AtomicU64,
-    conditional_barrier: std::sync::atomic::AtomicU64,
-    graph_create: std::sync::atomic::AtomicU64,
-    graph_reuse: std::sync::atomic::AtomicU64,
-    transfer_submit: std::sync::atomic::AtomicU64,
-    buffer_alloc: std::sync::atomic::AtomicU64,
-    buffer_drop: std::sync::atomic::AtomicU64,
-    upload_bytes: std::sync::atomic::AtomicU64,
-    download_bytes: std::sync::atomic::AtomicU64,
-    device_copy_bytes: std::sync::atomic::AtomicU64,
-}
-
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, imported: Option<(Arc<crate::gguf::Map>, u64, crate::weights::ImportedRange)> }
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64 }
 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
-        // Drop cannot return an error. A failed flush (including an active
-        // graph capture) is not proof that recorded GPU addresses are dead.
-        // Keep the allocation, device and any imported pages alive rather than
-        // freeing memory that a pending/recorded command may still reference.
-        if let Err(e) = self.vk.flush(&mut st) {
-            eprintln!("Vulkan buffer retirement failed; retaining allocation until process exit: {e:#}");
-            if let Some(imported) = self.imported.take() { std::mem::forget(imported); }
-            std::mem::forget(self.vk.clone());
-            return;
-        }
+        let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
-        if self.vk.r7_trace { self.vk.r7_commands.buffer_drop.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
-        if let Some((_, bytes, _)) = &self.imported {
-            if let Some(r3) = &self.vk.r3 { r3.release(*bytes); }
-        }
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(r3) = &self.r3 { r3.report(); }
-        if self.ps5 {
-            let [mapped, staged] = self.ps5_upload_bytes.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
-            eprintln!("PS5 fresh weights: mapped {mapped} bytes, staged {staged} bytes");
-        }
-        if self.r7_trace {
-            use std::sync::atomic::Ordering::Relaxed;
-            let c = &self.r7_commands;
-            for (name, counter) in [
-                ("dispatch_recorded", &c.dispatch), ("barrier_recorded", &c.barrier),
-                ("conditional_barrier_recorded", &c.conditional_barrier), ("graph_created", &c.graph_create),
-                ("graph_reused", &c.graph_reuse), ("transfer_submit", &c.transfer_submit),
-                ("buffer_alloc", &c.buffer_alloc), ("buffer_drop", &c.buffer_drop),
-                ("upload_bytes", &c.upload_bytes), ("download_bytes", &c.download_bytes),
-                ("device_copy_bytes", &c.device_copy_bytes),
-            ] {
-                eprintln!("r7_count,{name},{}", counter.load(Relaxed));
-            }
-        }
         if let Some((_, _, tot)) = &st.prof {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
@@ -578,45 +451,30 @@ impl Vk {
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
+        // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
+        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
+        // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
+        // 340 tok/s on a Vega 56), so gemm_raw takes gemm_f_dp, as llama.cpp does. RADV keeps gemmi_dp there, as before
+        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
+        // or 1 overrides the choice.
+        let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
+        let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
+        };
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
-        let ps5 = dev_props.vendor_id == 0x1002 && std::env::var("STRATA_PS5").is_ok_and(|v| v == "1");
-        // Upstream 1.4.0 TurboQuant Vulkan is experimental (and its tiled prefill rotates uninitialized Q).
-        // The PS5 profile intentionally refuses it pending rebuilt shaders and numerical/driver validation.
-        ensure!(!ps5 || (kv_k_mode < 4 && kv_v_mode < 4), "PS5: TurboQuant Vulkan is not validated; use F16/Q8/Q4/Q2 K/V");
-        // Vulkan does not override Backend::alloc_host/attn_host; enabling this CUDA experiment here only adds staging.
-        ensure!(!ps5 || std::env::var("STRATA_KV_HOST").unwrap_or_default().is_empty(),
-            "PS5 Vulkan: STRATA_KV_HOST is a CUDA host-attention experiment; unset it");
-        let mut dot = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dot)) };
-        let r2 = ps5_r2::Kernels::read(ps5, wave64, dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE)?;
-        if ps5 { crate::say!("PS5 R2: GEMV workgroup {}, small GEMM {}, packed signed dot accelerated {}", r2.wg, r2.small,
-            dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE); }
-        let ps5_gtt = ps5 && budget && std::env::var("STRATA_PS5_GTT").is_ok_and(|v| v == "1");
-        let r3_cfg = ps5_r3::probe(&instance, pd, ps5 && ps5_gtt, has(ash::ext::external_memory_host::NAME))?;
-        if r3_cfg.is_some() { exts.push(ash::ext::external_memory_host::NAME.as_ptr()); }
-        let ps5_direct = ps5 && std::env::var("STRATA_PS5_DIRECT").is_ok_and(|v| v == "1");
-        let ps5_host_reserve = if ps5 {
-            std::env::var("STRATA_PS5_HOST_RESERVE_MB").ok().map(|v| v.parse::<u64>()).transpose()
-                .context("STRATA_PS5_HOST_RESERVE_MB")?.unwrap_or(1536).checked_mul(1 << 20)
-                .context("STRATA_PS5_HOST_RESERVE_MB overflow")?
-        } else { 0 };
-        let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU || ps5;
-        if ps5 { crate::say!("PS5 profile: GTT {}, mapped upload {}, host reserve {} MiB (driver budget {})",
-            ps5_gtt, ps5_direct, ps5_host_reserve >> 20, budget); }
+        let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         let name_up = name.to_ascii_uppercase();
         let gfx11 = dev_props.vendor_id == 0x1002 && (igpu || (coop && coop_i8 != 32)
             || ["GFX11", "STRIX", "PHOENIX", "KRACKAN", "NAVI3", "RADEON 8", "RADEON 7", "RX 7"]
                 .iter().any(|k| name_up.contains(k)));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
-        // Validate requested R5 variant before allocating logical-device resources. Respect a lowered test limit.
-        let r5_smem = std::env::var("STRATA_VK_SMEM_LIMIT").ok().map(|v| v.parse::<u32>()).transpose()
-            .context("STRATA_VK_SMEM_LIMIT")?.unwrap_or(limits.max_compute_shared_memory_size)
-            .min(limits.max_compute_shared_memory_size);
-        let r5 = ps5_r5::Attention::read(ps5, wave64, coop, crate::cuda::llama_numerics(),
-            limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]), r5_smem)?;
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
@@ -655,9 +513,32 @@ impl Vk {
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
             .filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none()).map(|i| i as u32);
-        let qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
-        let dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
-            .enabled_extension_names(&exts).push_next(&mut f), None) }.with_context(|| format!("create device {name}"))?;
+        // STRATA_VK_PRIORITY=low|medium|high: the compute queue's global priority, so a desktop on the same GPU stays
+        // smooth (low). Without the driver extension it is ignored with a warning.
+        let gp = std::env::var("STRATA_VK_PRIORITY").ok().and_then(|v| match v.as_str() {
+            "low" => Some(vk::QueueGlobalPriorityKHR::LOW),
+            "medium" => Some(vk::QueueGlobalPriorityKHR::MEDIUM),
+            "high" => Some(vk::QueueGlobalPriorityKHR::HIGH),
+            _ => { crate::say!("warning: STRATA_VK_PRIORITY={v} is not low, medium or high; ignored"); None }
+        });
+        let gp_ext = [ash::khr::global_priority::NAME, ash::ext::global_priority::NAME].into_iter().find(|n| has(n));
+        if gp.is_some() && gp_ext.is_none() { crate::say!("warning: this driver has no queue priorities; STRATA_VK_PRIORITY ignored"); }
+        let gp = gp.filter(|_| gp_ext.is_some());
+        let mut gpi = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(gp.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
+        let mut qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+        let base_exts = exts.len();
+        if let (Some(_), Some(n)) = (gp, gp_ext) { qi[0] = qi[0].push_next(&mut gpi); exts.push(n.as_ptr()); }
+        let mut dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+            .enabled_extension_names(&exts).push_next(&mut f), None) };
+        if gp.is_some() && dev.is_err() {
+            // High priority may need privileges (VK_ERROR_NOT_PERMITTED): the default queue then.
+            crate::say!("warning: the driver refused STRATA_VK_PRIORITY ({:?}); default priority", dev.as_ref().err().unwrap());
+            qi[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio);
+            exts.truncate(base_exts);
+            dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+                .enabled_extension_names(&exts).push_next(&mut f), None) };
+        }
+        let dev = dev.with_context(|| format!("create device {name}"))?;
         let queue = unsafe { dev.get_device_queue(qf, 0) };
         let tq = tf.map(|f| unsafe { dev.get_device_queue(f, 0) });
         let tpool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(tf.unwrap_or(qf)), None) }?;
@@ -670,12 +551,13 @@ impl Vk {
         // device with Xid 13). STRATA_VK_SMEM_LIMIT pretends the device reports another value, so a test can exercise
         // the refusal without a doctored shader.
         let mut smem_limit = unsafe { instance.get_physical_device_properties(pd) }.limits.max_compute_shared_memory_size;
-        // The AMD proprietary driver on Windows reports 32768 on RDNA3/4 cards (cooperative matrices), which really have
-        // 64 KB (issue #20; vulkaninfo agrees with the driver, Linux RADV reports 65536). No kernel needs more than 49152.
+        // The AMD proprietary driver on Windows reports 32768 on RDNA3/4 cards (cooperative matrices) and on GCN (Vega,
+        // issue #133), which really have 64 KB (issue #20; vulkaninfo agrees with the driver, Linux RADV reports 65536).
+        // No kernel needs more than 49152.
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drv)) };
-        if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && coop && smem_limit == 32768 { smem_limit = 49152; }
-        if let Ok(v) = std::env::var("STRATA_VK_SMEM_LIMIT") { smem_limit = smem_limit.min(v.parse().context("STRATA_VK_SMEM_LIMIT")?); }
+        if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && smem_limit == 32768 { smem_limit = 49152; }
+        if let Ok(v) = std::env::var("STRATA_VK_SMEM_LIMIT") { smem_limit = v.parse().context("STRATA_VK_SMEM_LIMIT")?; }
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(qf);
         let pool = unsafe { dev.create_command_pool(&pool_info, None) }?;
         let gpool = unsafe { dev.create_command_pool(&pool_info, None) }?;
@@ -689,8 +571,8 @@ impl Vk {
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
-        let r3 = r3_cfg.map(|cfg| ps5_r3::HostImport::new(cfg, &instance, &dev));
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, ps5, r2, r3, ps5_gtt, ps5_direct, ps5_host_reserve, ps5_upload_bytes: Default::default(), r6_trace: ps5 && std::env::var("STRATA_PS5_R6").is_ok_and(|v| v == "1"), r6_seen: Default::default(), r14_trace: ps5 && std::env::var("STRATA_PS5_R14_TRACE").as_deref() == Ok("1"), r14_seen: Default::default(), gfx11, wave64, rcp_d, coop, dp_tile, r5, r5_logged: Default::default(), coop_i8, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, max_dispatch: limits.max_compute_work_group_count, ts_period, r7_trace: std::env::var("STRATA_R7_VK_TRACE").is_ok_and(|v| v == "1"), r7_commands: Default::default(), stats, layout, st: Mutex::new(st) };
+        let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -727,9 +609,10 @@ impl Vk {
         let yn = |b: bool| if b { "yes" } else { "no" };
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
-        crate::say!("vulkan: {name} ({} {}){amd}, cooperative matrix f16 {} int8 {i8_s}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
-        if !v.0.coop { crate::say!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
+        let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
 
@@ -755,31 +638,13 @@ impl Vk {
 impl Inner {
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    fn heap_budget(&self) -> vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static> {
-        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        {
-            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-            unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
-        }
-        b
-    }
-
-    fn ps5_host_room(&self) -> u64 {
-        // Unknown host availability is not permission to borrow from system RAM.
-        crate::memory::available_ram().unwrap_or(0).saturating_sub(self.ps5_host_reserve)
-    }
-
-    fn heap_free(&self, b: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>, h: usize) -> u64 {
-        b.heap_budget[h].min(self.mem.memory_heaps[h].size).saturating_sub(b.heap_usage[h])
-    }
-
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
     fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
-        let size = bytes.max(1).checked_next_multiple_of(4).context("Vulkan buffer size overflow")? as u64;
+        let size = bytes.max(1).next_multiple_of(4) as u64;
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
         if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
@@ -787,98 +652,32 @@ impl Inner {
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
         let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
-        let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && ((self.igpu && !self.ps5) || self.ps5_gtt) {
+        let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
         } else {
             wants.to_vec()
         };
-        // Do not let RADV silently oversubscribe a heap on PS5. Unlike a discrete GPU,
-        // GTT borrows from the same physical RAM the CPU experts and Linux need.
-        let budget = (self.ps5 && self.budget && (wants == DEVICE || wants == MAPPED_DEVICE)).then(|| self.heap_budget());
-        let host_room = if budget.is_some() { self.ps5_host_room() } else { 0 };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
-        let r15_strict = self.ps5 && std::env::var_os("STRATA_PS5_R15_RESIDENCY").is_some();
-        // A later heap rejection must not hide an earlier driver allocation failure.
-        let mut r15_driver_err = None;
         let mut mem_ok = None;
-        let mut nonlocal = false;
         'outer: for want in candidates {
             for i in 0..self.mem.memory_type_count {
                 if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
-                    let h = self.mem.memory_types[i as usize].heap_index as usize;
-                    if let Some(b) = &budget {
-                        let local = self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                        let free = self.heap_free(b, h);
-                        let room = if local { free } else if self.ps5_gtt { free.min(host_room) } else { 0 };
-                        if req.size > room {
-                            if r15_strict {
-                                eprintln!("r15_heap_shortfall,heap={h},requested={bytes},required={},room={room},shortfall={}", req.size, req.size-room);
-                            }
-                            last_err = Ps5HeapBudgetExceeded { heap: h, required: req.size, room }.into();
-                            continue;
-                        }
-                    }
                     match unsafe {
                         self.dev.allocate_memory(
                             &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags),
                             None,
                         )
                     } {
-                        Ok(m) => {
-                            nonlocal = wants == DEVICE && !self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-                            mem_ok = Some((m, i)); break 'outer;
-                        }
-                        Err(e) => {
-                            let error = anyhow::Error::from(e).context(format!("allocate {bytes} bytes"));
-                            if r15_strict {
-                                if e == vk::Result::ERROR_DEVICE_LOST {
-                                    unsafe { self.dev.destroy_buffer(buf, None) };
-                                    return Err(error);
-                                }
-                                r15_driver_err = Some(error);
-                            } else { last_err = error; }
-                        }
+                        Ok(m) => { mem_ok = Some(m); break 'outer; }
+                        Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
                     }
                 }
             }
         }
-        let (mem, memory_type) = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(r15_driver_err.unwrap_or(last_err)); } };
-        if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
-            unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None); }
-            return Err(e.into());
-        }
-        if self.ps5 && r13_mem_trace() {
-            let mt = self.mem.memory_types[memory_type as usize];
-            let role = if wants == DEVICE { "device" } else if wants == MAPPED_DEVICE { "immutable_upload" }
-                else if wants == HOST { "host_staging" } else if wants == BAR_AMD || wants == BAR { "mailbox" } else { "other" };
-            eprintln!("r13_mem_alloc,{role},requested={bytes},allocated={},type={memory_type},heap={},flags={:#x},host_cached={}",
-                req.size, mt.heap_index, mt.property_flags.as_raw(), mt.property_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED));
-        }
-        if nonlocal { self.r6_mark(1 << 7, "gtt_nonlocal"); }
+        let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
+        unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
         Ok((buf, mem))
-    }
-
-    fn r6_mark(&self, bit: u32, name: &str) {
-        if self.r6_trace && self.r6_seen.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
-            eprintln!("PS5 R6 exercised: {name}");
-        }
-    }
-
-    // Separate bitset: the inherited R6 marker namespace is exhausted. Only R14
-    // campaigns request these additional markers; older experiments are unchanged.
-    fn r14_mark_dense_reference(&self, ty: GgmlType, fp16: bool) {
-        if !self.r14_trace { return; }
-        let (bit, name) = match (ty, fp16) {
-            (GgmlType::Q5K, false) => (1, "r14_base_q5"),
-            (GgmlType::Q6K, false) => (2, "r14_base_q6"),
-            (GgmlType::Q5K, true) => (4, "r14_f16_q5"),
-            (GgmlType::Q6K, true) => (8, "r14_f16_q6"),
-            _ => return,
-        };
-        if self.r14_seen.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
-            eprintln!("PS5 R6 exercised: {name}");
-        }
     }
 
     /// Where ops record: the graph being recorded, else the open command buffer.
@@ -892,11 +691,8 @@ impl Inner {
         if let Some(c) = st.cur { return Ok(c); }
         let c = match st.spare.pop() { Some(c) => c, None => unsafe { self.dev.allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default().command_pool(st.pool).command_buffer_count(1)) }?[0] };
-        if let Err(e) = unsafe { self.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) } {
-            unsafe { self.dev.free_command_buffers(st.pool, &[c]) };
-            return Err(e.into());
-        }
+        unsafe { self.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }?;
         st.cur = Some(c);
         if st.need_cond { self.cond_on(st, c); }
         Ok(c)
@@ -904,7 +700,6 @@ impl Inner {
 
     /// Orders everything recorded so far before what follows (`HOST`: also before host reads).
     fn barrier(&self, cb: vk::CommandBuffer, host: bool) {
-        if self.r7_trace { self.r7_commands.barrier.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let all = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
         let (dst, dst_access) = if host { (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ) } else {
             (all, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
@@ -927,7 +722,6 @@ impl Inner {
 
     fn cond_on(&self, st: &mut State, cb: vk::CommandBuffer) {
         let Some(cr) = self.cr.as_ref().filter(|_| !st.no_cond) else { return };
-        if self.r7_trace { self.r7_commands.conditional_barrier.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::CONDITIONAL_RENDERING_READ_EXT);
         unsafe {
             self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::CONDITIONAL_RENDERING_EXT,
@@ -951,10 +745,7 @@ impl Inner {
         if let Some(c) = st.cur.take() {
             st.copied.1 = 0;
             self.end_cond(st, c);
-            if let Err(e) = unsafe { self.dev.end_command_buffer(c) } {
-                unsafe { self.dev.free_command_buffers(st.pool, &[c]) };
-                return Err(e.into());
-            }
+            unsafe { self.dev.end_command_buffer(c) }?;
             st.used.push(c);
             st.queued.push(c);
         }
@@ -974,11 +765,7 @@ impl Inner {
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
         let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
             .signal_semaphores(&ss).push_next(&mut tl);
-        let submit_start = self.r7_trace.then(std::time::Instant::now);
         unsafe { self.dev.queue_submit(self.queue, &[si], fence) }?;
-        if let Some(start) = submit_start {
-            eprintln!("r7,host,compute_submit,{},{},{}", st.cval, cbs.len(), start.elapsed().as_nanos());
-        }
         st.twait = 0;
         st.busy = true;
         if wait {
@@ -998,9 +785,6 @@ impl Inner {
                     r => break r?,
                 }
             }
-            if self.r7_trace {
-                eprintln!("r7,host,compute_fence_wait,{},1,{}", st.cval, t0.elapsed().as_nanos());
-            }
             if !e.is_null() { unsafe { e.add(2).write_volatile(0) } }
             unsafe {
                 self.dev.reset_fences(&[st.fence])?;
@@ -1019,11 +803,7 @@ impl Inner {
                 unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
                 for (i, n) in names.drain(..).enumerate() {
                     let e = tot.entry(n).or_default();
-                    let ticks = t[2 * i + 1].saturating_sub(t[2 * i]);
-                    e.0 += ticks;
-                    if self.r7_trace {
-                        eprintln!("r7,gpu,{n},{},{},{}", st.cval, i, ticks as f64 * self.ts_period as f64);
-                    }
+                    e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
                     if i > 0 && t[2 * i] >= t[2 * i - 1] {
                         let g = tot.entry("_barrier_gap").or_default();
@@ -1062,10 +842,7 @@ impl Inner {
     /// Submit the open transfer command buffer, after compute submit `bwait`.
     fn tsubmit(&self, st: &mut State) -> anyhow::Result<()> {
         let (Some(c), Some(q)) = (st.tcur.take(), self.tq) else { return Ok(()) };
-        if let Err(e) = unsafe { self.dev.end_command_buffer(c) } {
-            unsafe { self.dev.free_command_buffers(st.tpool, &[c]) };
-            return Err(e.into());
-        }
+        unsafe { self.dev.end_command_buffer(c) }?;
         st.tused.push(c);
         st.tval += 1;
         let (a, b, v) = (st.tstart, st.staged, st.tval);
@@ -1077,7 +854,6 @@ impl Inner {
         let si = vk::SubmitInfo::default().command_buffers(&cs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
             .signal_semaphores(&ss).push_next(&mut tl);
         unsafe { self.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
-        if self.r7_trace { self.r7_commands.transfer_submit.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         st.busy = true;
         Ok(())
     }
@@ -1097,11 +873,8 @@ impl Inner {
         st.tstart = st.staged;
         let c = match st.tspare.pop() { Some(c) => c, None => unsafe { self.dev.allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default().command_pool(st.tpool).command_buffer_count(1)) }?[0] };
-        if let Err(e) = unsafe { self.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) } {
-            unsafe { self.dev.free_command_buffers(st.tpool, &[c]) };
-            return Err(e.into());
-        }
+        unsafe { self.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }?;
         st.tcur = Some(c);
         Ok(c)
     }
@@ -1176,6 +949,8 @@ impl Vk {
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
+        // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
+        let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
         let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
@@ -1195,8 +970,6 @@ impl Vk {
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
-        ensure!(groups.iter().zip(self.0.max_dispatch).all(|(&n, max)| n <= max as usize),
-            "{name}: dispatch {groups:?} exceeds device limits {:?}", self.0.max_dispatch);
         let mut pc = Vec::with_capacity(128);
         for a in args { a.put(&mut pc) }
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
@@ -1212,34 +985,6 @@ impl Vk {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
-        if self.0.r7_trace { self.0.r7_commands.dispatch.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-        if self.0.r6_trace {
-            let bit = match name {
-                "gemv_q_ps5_64" | "moe_gemv_q_ps5_64" => 1,
-                "gemv_q_ps5_128" | "moe_gemv_q_ps5_128" => 2,
-                "gemmi_dp_ps5_32" => 4,
-                "gemmi_dp_ps5_64" => 1 << 8,
-                "gemm_f_dp_ps5_iq32" => 1 << 9,
-                "gemmi_dp_ps5_iq32" => 1 << 12,
-                "gemmi_dp_ps5_iq64" => 1 << 13,
-                "gemm_f_dp_ps5_iq32_lut" => 1 << 16,
-                "gemmi_dp_ps5_lut" => 1 << 17,
-                "gemmi_dp_ps5_iq32_lut" => 1 << 18,
-                "gemmi_dp_ps5_iq64_lut" => 1 << 19,
-                "attn_prefill_ps5_256" => 8,
-                "attn_prefill_ps5_512" => 16,
-                "attn_prefill_ps5_1024" => 32,
-                _ => 0,
-            };
-            if bit != 0 { self.0.r6_mark(bit, name); }
-            if matches!(name, "gemmi_dp_ps5_lut" | "gemmi_dp_ps5_iq32_lut" | "gemmi_dp_ps5_iq64_lut") {
-                match spec.get(1).copied() {
-                    Some(18) => self.0.r6_mark(1 << 20, "r13_lut_iq3xxs"),
-                    Some(23) => self.0.r6_mark(1 << 21, "r13_lut_iq4xs"),
-                    _ => (),
-                }
-            }
-        }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
@@ -1248,19 +993,6 @@ impl Vk {
                 ("gemv_q", Some(14)) => "gemv_q:Q6_K",
                 ("gemv_q", Some(8)) => "gemv_q:Q8_0",
                 ("gemv_q", Some(18)) => "gemv_q:IQ3_XXS",
-                ("gemm_f_dp", Some(17)) => "gemm_f_dp:IQ2_XS",
-                ("gemmi_dp", Some(13)) => "gemmi_dp:Q5_K",
-                ("gemmi_dp", Some(14)) => "gemmi_dp:Q6_K",
-                ("gemmi_dp", Some(8)) => "gemmi_dp:Q8_0",
-                ("gemmi_dp_ps5_32", Some(13)) => "gemmi_dp_ps5_32:Q5_K",
-                ("gemmi_dp_ps5_32", Some(14)) => "gemmi_dp_ps5_32:Q6_K",
-                ("gemmi_dp_ps5_64", Some(13)) => "gemmi_dp_ps5_64:Q5_K",
-                ("gemmi_dp_ps5_64", Some(14)) => "gemmi_dp_ps5_64:Q6_K",
-                ("gemmi_dp", Some(18)) => "gemmi_dp:IQ3_XXS",
-                ("gemmi_dp", Some(23)) => "gemmi_dp:IQ4_XS",
-                ("moe_gemv_q", Some(17)) => "moe_gemv_q:IQ2_XS",
-                ("moe_gemv_q", Some(23)) => "moe_gemv_q:IQ4_XS",
-                ("moe_down_combine", Some(23)) => "moe_down_combine:IQ4_XS",
                 ("moe_gemv_q", Some(18)) => "moe_gemv_q:IQ3_XXS",
                 ("moe_gemv_q", Some(11)) => "moe_gemv_q:Q3_K",
                 ("moe_down_combine", Some(18)) => "moe_down_combine:IQ3_XXS",
@@ -1274,10 +1006,9 @@ impl Vk {
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
     fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
-        if self.0.r7_trace { self.0.r7_commands.buffer_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, imported: None };
+        let owner = Mem { vk: self.0.clone(), buf, mem, addr };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
@@ -1299,7 +1030,7 @@ impl State {
     /// The buffer holding `bytes` from device address `addr`, and the offset of `addr` in it.
     fn find(&self, addr: u64, bytes: usize) -> anyhow::Result<(vk::Buffer, u64)> {
         let (&a, &(b, len)) = self.bufs.range(..=addr).next_back().with_context(|| format!("{addr:#x} is not a device buffer"))?;
-        ensure!((addr - a).checked_add(bytes as u64).is_some_and(|end| end <= len as u64), "{bytes} bytes at {addr:#x} pass the end of its buffer");
+        ensure!(addr - a + bytes as u64 <= len as u64, "{bytes} bytes at {addr:#x} pass the end of its buffer");
         Ok((b, addr - a))
     }
 }
@@ -1317,164 +1048,31 @@ impl Vk {
 }
 
 impl Vk {
-    // Shape-only tuning; the shader's per-row reduction and combine order do not change.
-    fn r11_rpw(&self, ty: GgmlType, key: &str, baseline: usize) -> anyhow::Result<usize> {
-        if !self.0.ps5 || self.0.wave64 || !matches!(ty, GgmlType::IQ2XS | GgmlType::IQ3XXS | GgmlType::IQ4XS) { return Ok(baseline); }
-        static GEMV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        static DOWN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        let setting = if key == "STRATA_PS5_R11_GEMV_RPW" { &GEMV } else { &DOWN };
-        match setting.get_or_init(|| std::env::var(key).ok()).as_deref().unwrap_or("0") {
-            "0" => Ok(baseline), "1" => Ok(1), "2" => Ok(2), "4" => Ok(4), "8" => Ok(8),
-            v => anyhow::bail!("{key}: expected 0, 1, 2, 4 or 8, got {v}"),
-        }
-    }
-
-    fn r11_iq32(&self, ty: GgmlType) -> bool {
-        static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        cfg!(feature = "ps5-r2") && self.0.ps5 && !self.0.wave64 && !self.0.coop && ty == GgmlType::IQ2XS
-            && *ENABLE.get_or_init(|| std::env::var("STRATA_PS5_R11_IQ32").as_deref() == Ok("1"))
-    }
-
-    // R12: independent routed INT8 tiles, no cooperative matrices or changed arithmetic.
-    fn r12_iq_tile(&self, ty: GgmlType) -> usize {
-        static TILE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if !cfg!(feature = "ps5-r2") || !self.0.ps5 || self.0.wave64 || self.0.coop_i8 != 0
-            || !matches!(ty, GgmlType::IQ3XXS | GgmlType::IQ4XS) { return 0; }
-        *TILE.get_or_init(|| match std::env::var("STRATA_PS5_R12_IQ_INT_TILE").as_deref() {
-            Ok("32") => 32, Ok("64") => 64, _ => 0,
-        })
-    }
-
-    // R13: independent LUT locality experiment, restricted to routed PS5 kernels.
-    fn r13_lut(&self, ty: GgmlType) -> bool {
-        static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if !cfg!(feature = "ps5-r2") || !self.0.ps5 || self.0.wave64 || self.0.coop || self.0.coop_i8 != 0 { return false; }
-        let mode = MODE.get_or_init(|| std::env::var("STRATA_PS5_R13_LUT").ok()).as_deref();
-        match ty {
-            GgmlType::IQ2XS => self.r11_iq32(ty) && matches!(mode, Some("iq2" | "all")),
-            GgmlType::IQ3XXS | GgmlType::IQ4XS => matches!(mode, Some("int" | "all")),
-            _ => false,
-        }
-    }
-
-    // Same selector for preflight and dispatch. Exceeding the physical LDS limit
-    // falls back to the exact corresponding non-LUT kernel (never another contract).
-    fn r13_gemm_kernel(&self, ty: GgmlType, base: &'static str) -> &'static str {
-        if !self.r13_lut(ty) { return base; }
-        let name = match base {
-            "gemm_f_dp_ps5_iq32" => "gemm_f_dp_ps5_iq32_lut",
-            "gemmi_dp" => "gemmi_dp_ps5_lut",
-            "gemmi_dp_ps5_iq32" => "gemmi_dp_ps5_iq32_lut",
-            "gemmi_dp_ps5_iq64" => "gemmi_dp_ps5_iq64_lut",
-            _ => return base,
-        };
-        // Conservative device gate; the actual specialized SPIR-V size is checked
-        // in preflight and pipeline creation, not on every hot dispatch.
-        if self.0.smem_limit >= 64 * 1024 { name } else { base }
-    }
-
-    fn gemm_q8_supported(&self, ty: GgmlType, cols: usize) -> bool {
-        // LLAMA_Q8 reduces over all 16 lanes of a 256-element block. A trailing
-        // half block would shuffle from inactive invocations in quant_q8.comp.
-        crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(if self.0.llama != 0 { 256 } else { 128 })
-    }
-
     fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
-        let need = n_x.saturating_mul(cols.saturating_add(cols / 8).saturating_add(cols / 4));
+        let need = n_x * (cols + cols / 8 + cols / 4);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
     }
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !self.gemm_q8_supported(ty, cols) { return Ok(None); }
-        let need = q8_gemm_bytes(n_x, cols, x_stride)?;
+        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
-        if q8.1 == key {
-            if self.0.ps5 && r13_quant_trace() { eprintln!("r13_q8,hit,rows={n_x},cols={cols},stride={x_stride},type={}", ty.name()); }
-            return Ok(Some(q8.0.addr()));
-        }
-        // A miss may replace the allocation or fail during recording. Never leave the
-        // old key advertising a buffer whose contents are no longer guaranteed.
-        q8.1 = None;
-        ensure!(!self.0.st().batch, "Q8 preparation requires an ordered dispatch outside batch");
-        ensure!(x != 0 && x % 4 == 0, "Q8 input must be a nonnull aligned F32 address");
-        if self.0.ps5 { self.0.st().find(x, gemm_matrix_bytes(n_x, x_stride, cols)?)?; }
-        if q8.0.len() < need {
-            // Graphs retain device addresses in push constants, even after their
-            // submissions finish. A flush alone cannot make replacing one safe.
-            if q8.0.len() != 0 {
-                ensure!(self.0.st().rec.is_none(), "cannot grow Q8 scratch during graph recording");
-                self.graph_clear()?;
-            }
-            q8.0 = self.alloc(need)?;
-        }
+        if q8.1 == key { return Ok(Some(q8.0.addr())); }
+        let need = n_x * (cols + cols / 8 + cols / 4);
+        if q8.0.len() < need { q8.0 = self.alloc(need)?; }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
         self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
-        if self.0.ps5 && r13_quant_trace() { eprintln!("r13_q8,miss,rows={n_x},cols={cols},stride={x_stride},type={}", ty.name()); }
         Ok(Some(xq))
-    }
-
-    // A graph can write Q8 scratch without calling q8_x on replay. A discarded
-    // recording can also have published a key for a quantization that never ran.
-    // Reuse remains available within each recording and ordered non-graph sequence.
-    fn invalidate_q8_keys(&self) {
-        self.3.lock().unwrap().1 = None;
-        self.4.lock().unwrap().1 = None;
-    }
-
-    // One marker per routed format and geometry, independent of the dense oracle.
-    // Existing R12/R13 markers identify the kernel; these prove both formats used it.
-    fn mark_routed_iq(&self, ty: GgmlType, kernel: &str) {
-        if !self.0.ps5 || !self.0.r6_trace { return; }
-        let (bit, name) = match (ty, kernel) {
-            (GgmlType::IQ3XXS, "gemmi_dp") => (22, "r13_int_base_iq3xxs"),
-            (GgmlType::IQ4XS, "gemmi_dp") => (23, "r13_int_base_iq4xs"),
-            (GgmlType::IQ3XXS, "gemmi_dp_ps5_iq32") => (24, "r13_int_32_iq3xxs"),
-            (GgmlType::IQ4XS, "gemmi_dp_ps5_iq32") => (25, "r13_int_32_iq4xs"),
-            (GgmlType::IQ3XXS, "gemmi_dp_ps5_iq64") => (26, "r13_int_64_iq3xxs"),
-            (GgmlType::IQ4XS, "gemmi_dp_ps5_iq64") => (27, "r13_int_64_iq4xs"),
-            (GgmlType::IQ3XXS, "gemm_f_dp") => (28, "r13_int_f16_iq3xxs"),
-            (GgmlType::IQ4XS, "gemm_f_dp") => (29, "r13_int_f16_iq4xs"),
-            _ => return,
-        };
-        self.0.r6_mark(1u32 << bit, name);
     }
 
     /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
     /// src/cuda/mod.rs, with the same choice of f16 or int8 products (`Gpu::mmq`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
+        ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
-        ensure!(rows > 0 && cols > 0 && cols % 64 == 0 && cols % ty.block_elems() == 0,
-            "{} matrix {rows}x{cols}: GEMM needs nonempty complete blocks and a multiple of 64 columns", ty.name());
-        ensure!(n_x > 0 && x_stride >= cols && y_stride >= rows && [rows, cols, n_x, nd, x_stride, y_stride].iter().all(|&v| u32::try_from(v).is_ok()),
-            "GEMM invalid dimensions or strides");
-        let sbb = ty.block_bytes() * 256 / ty.block_elems();
-        ensure!(cols.checked_mul(sbb).is_some_and(|v| v <= u32::MAX as usize), "GEMM rowb intermediate exceeds shader uint range");
-        ensure!(rows.checked_mul(ty.row_bytes(cols as u64)).is_some_and(|v| v <= u32::MAX as usize),
-            "GEMM weight offsets exceed shader uint range");
-        ensure!(n_x.checked_mul(x_stride).is_some_and(|v| v <= u32::MAX as usize), "GEMM input offsets exceed shader uint range");
-        // Routed output rows are indexed by the tile list, not n_x. Only dense output is bounded by nd here.
-        ensure!(tiles != 0 || nd.checked_mul(y_stride).is_some_and(|v| v <= u32::MAX as usize), "GEMM output offsets exceed shader uint range");
-        ensure!(x != 0 && x % 4 == 0 && y != 0 && y % 4 == 0 && xrow % 4 == 0 && tiles % 8 == 0,
-            "GEMM invalid buffer-reference alignment");
-        ensure!(tiles != 0 || (wd != 0 && nd == n_x && n_tiles == nd.div_ceil(128)), "GEMM invalid dense geometry");
-        // Validate actual device allocations on PS5. The tile list is device data:
-        // individual routed row ranges remain the planner's responsibility.
-        if self.0.ps5 {
-            let st = self.0.st();
-            st.find(x, gemm_matrix_bytes(n_x, x_stride, cols)?)?;
-            st.find(y, gemm_matrix_bytes(if tiles == 0 { nd } else { 1 }, y_stride, rows)?)?;
-            if tiles != 0 {
-                ensure!(n_tiles <= (u32::MAX / 2) as usize, "GEMM tile indexing exceeds shader uint range");
-                st.find(tiles, n_tiles.checked_mul(16).context("GEMM tile list overflow")?)?;
-                if xrow != 0 { st.find(xrow, 4)?; }
-            } else {
-                st.find(wd, rows.checked_mul(ty.row_bytes(cols as u64)).context("GEMM weight span overflow")?)?;
-            }
-        }
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
@@ -1482,23 +1080,8 @@ impl Vk {
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
-        let int8 = self.gemm_q8_supported(ty, cols);
-        let f = !int8 || (!reuse && self.0.st().batch);
-        if self.0.ps5 && r13_quant_trace() && int8 && f {
-            eprintln!("r13_q8,batch_fallback,rows={n_x},cols={cols},stride={x_stride},type={}", ty.name());
-        }
-        static R11_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *R11_PROFILE.get_or_init(|| std::env::var("STRATA_PS5_R11_PROFILE").as_deref() == Ok("1")) {
-            // Nominal compressed weight bytes per listed tile, not measured bus traffic (short tiles may re-read).
-            eprintln!("r11_gemm_shape,{},rows={},cols={},tiles={},routed={},x_rows={},contract={},weight_bytes_per_tile={}",
-                ty.name(),rows,cols,n_tiles,tiles!=0,n_x,if f {"f16"} else {"q8"},rows.saturating_mul(ty.row_bytes(cols as u64)));
-        }
-        // The R8 oracle selects a contract from type and columns. Reject any routed fallback caused by batching.
-        static R8_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if tiles != 0 && *R8_PROBE.get_or_init(|| std::env::var("STRATA_PS5_R8_CONTRACT").as_deref() == Ok("1")
-            || std::env::var("STRATA_R7_R4_STAGE_PROBE").as_deref() == Ok("1")) {
-            ensure!(!self.0.st().batch, "R8 routed numerical probe excludes batched GEMM");
-        }
+        let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
+        let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
         let sm = tiles == 0 && grid[0] * grid[1] < 112 && if f { self.0.coop } else { self.0.coop_i8 != 0 };
@@ -1507,15 +1090,8 @@ impl Vk {
         // gemmi loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         if f {
             if !same { q8.1 = None; }
-            gemm_f_input_alignment(x, x_stride)?;
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
-            if tiles != 0 && self.r11_iq32(ty) {
-                return self.run(self.r13_gemm_kernel(ty, "gemm_f_dp_ps5_iq32"), &spec, grid, &args);
-            }
-            let kernel = if !self.0.coop { "gemm_f_dp" } else if sm { "gemm_fs" } else { "gemm_f" };
-            self.run(kernel, &spec, grid, &args)?;
-            if tiles != 0 { self.mark_routed_iq(ty, kernel); }
-            else { self.0.r14_mark_dense_reference(ty, true); }
+            self.run(if !self.0.coop { "gemm_f_dp" } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
             return Ok(());
@@ -1542,98 +1118,9 @@ impl Vk {
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
-        if tiles != 0 {
-            let tile = self.r12_iq_tile(ty);
-            if tile != 0 {
-                // Original routed tile list is bounded to 128 positions. z selects
-                // a disjoint subtile; each output still reduces the entire K dimension.
-                let kernel = self.r13_gemm_kernel(ty, if tile == 32 { "gemmi_dp_ps5_iq32" } else { "gemmi_dp_ps5_iq64" });
-                self.run(kernel, &spec, [grid[0], grid[1], crate::backend::GEMM_BM / tile], &args)?;
-                self.mark_routed_iq(ty, kernel);
-                return Ok(());
-            }
-        }
-        if tiles != 0 && self.0.coop_i8 == 0 {
-            let kernel = self.r13_gemm_kernel(ty, "gemmi_dp");
-            self.run(kernel, &spec, grid, &args)?;
-            self.mark_routed_iq(ty, kernel);
-            return Ok(());
-        }
-        let r14_tile = self.0.r2.dense_r14(ty, self.0.coop_i8, tiles, nd);
-        if r14_tile != 0 {
-            let kernel = if r14_tile == 32 { "gemmi_dp_ps5_32" } else { "gemmi_dp_ps5_64" };
-            self.run(kernel, &spec, [grid[0], nd.div_ceil(r14_tile), 1], &args)?;
-            // The two remaining R6 bits identify both target types, independently
-            // of the legacy dense shader marker. Emit only after recording succeeds.
-            match ty {
-                GgmlType::Q5K => self.0.r6_mark(1u32 << 30, "r14_dense_q5"),
-                GgmlType::Q6K => self.0.r6_mark(1u32 << 31, "r14_dense_q6"),
-                _ => unreachable!("R14 dense type gate"),
-            }
-            return Ok(());
-        }
-        if self.0.r2.tiled64(self.0.coop_i8, tiles, nd) {
-            // SM=2 uses two 16-column fragments per logical wave and 64 dense positions.
-            // No split-K (z=1); original tile-list and cooperative routes remain untouched.
-            return self.run("gemmi_dp_ps5_64", &spec, [grid[0], nd.div_ceil(64), 1], &args);
-        }
-        if self.0.r2.small_dense(self.0.coop_i8, tiles, nd) {
-            return self.run("gemmi_dp_ps5_32", &spec, [grid[0], nd.div_ceil(32), 1], &args);
-        }
         self.run(if self.0.coop_i8 == 0 { "gemmi_dp" } else if sm { gks } else { gk }, &spec, grid, &args)?;
-        if tiles == 0 { self.0.r14_mark_dense_reference(ty, false); }
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
-    }
-}
-
-// Last row needs only `width` elements, not trailing padding.
-fn gemm_matrix_bytes(n: usize, stride: usize, width: usize) -> anyhow::Result<usize> {
-    ensure!(n > 0 && width > 0 && stride >= width, "invalid GEMM matrix span");
-    (n - 1).checked_mul(stride).and_then(|v| v.checked_add(width)).and_then(|v| v.checked_mul(4))
-        .context("GEMM matrix span overflow")
-}
-
-#[test]
-fn r13_audit_matrix_span() {
-    assert_eq!(gemm_matrix_bytes(2, 260, 256).unwrap(), 2064);
-    assert_eq!(gemm_matrix_bytes(1, usize::MAX, 16).unwrap(), 64);
-    for (n, s, w) in [(0, 256, 256), (1, 256, 0), (2, 255, 256), (usize::MAX, 256, 256), (2, usize::MAX, 1)] {
-        assert!(gemm_matrix_bytes(n, s, w).is_err());
-    }
-}
-
-// gemm_f uses V4 references and integer division of float offsets by four.
-// A non-multiple-of-four stride otherwise silently selects the wrong input row.
-fn gemm_f_input_alignment(x: u64, stride: usize) -> anyhow::Result<()> {
-    ensure!(x != 0 && x % 16 == 0 && stride % 4 == 0, "FP16 GEMM requires 16-byte input address and a stride divisible by four");
-    Ok(())
-}
-
-#[test]
-fn r13_audit_f16_alignment() {
-    assert!(gemm_f_input_alignment(0x1000, 2048).is_ok());
-    assert!(gemm_f_input_alignment(0x1010, 260).is_ok());
-    for (x, stride) in [(0, 256), (0x1004, 256), (0x1000, 257), (0x1000, 258), (0x1000, 259)] {
-        assert!(gemm_f_input_alignment(x, stride).is_err());
-    }
-}
-
-// quant_q8 and gemmi use uint products before dividing by four; reject truncation before allocating or dispatching.
-fn q8_gemm_bytes(n: usize, cols: usize, stride: usize) -> anyhow::Result<usize> {
-    ensure!(n > 0 && cols > 0 && cols % 128 == 0 && stride >= cols, "invalid Q8 GEMM geometry");
-    let limit = u32::MAX as usize;
-    ensure!(n.checked_mul(stride).is_some_and(|v| v <= limit), "Q8 input offsets exceed shader uint range");
-    let bytes = cols.checked_add(cols / 8).and_then(|v| v.checked_add(cols / 4)).and_then(|v| v.checked_mul(n))
-        .filter(|&v| v <= limit).context("Q8 GEMM byte offsets exceed shader uint range")?;
-    Ok(bytes)
-}
-
-#[test]
-fn r12_audit_q8_geometry() {
-    assert_eq!(q8_gemm_bytes(512, 2048, 2048).unwrap(), 1441792);
-    for (n, c, s) in [(0,128,128),(1,0,0),(1,64,64),(1,128,127),(usize::MAX,128,128), (1<<24,256,256), (1<<24,128,512)] {
-        assert!(q8_gemm_bytes(n,c,s).is_err());
     }
 }
 
@@ -1648,8 +1135,8 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
-    fn ps5_preset(&self) -> bool { self.0.ps5 }
-    fn ps5_heap_budget_guard(&self) -> bool { self.0.ps5 && self.0.budget }
+    // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -1669,50 +1156,9 @@ impl Backend for Vk {
 
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, DEVICE)?.0) }
 
-    fn upload_immutable(&self, t: &crate::weights::Tensor, source: &crate::gguf::Gguf) -> anyhow::Result<GpuTensor> {
-        if let Some(b) = self.try_import_weight(t, source)? {
-            return Ok(GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale));
-        }
-        self.upload(t)
-    }
-
-    fn upload_bytes(&self, src: &[u8]) -> anyhow::Result<Buf> {
-        // New buffer, never used by a submitted or recorded command: the next queue
-        // submission makes coherent host writes available to device operations.
-        // Do not use this path for live expert slots, KV, scratch or mailbox updates.
-        if self.0.ps5_direct && src.len() > 65536 {
-            if let Ok((buf, mem)) = self.0.buffer(src.len(), MAPPED_DEVICE) {
-                match unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-                    Ok(p) => {
-                        unsafe {
-                            let p = p.cast::<u8>();
-                            r13_host_copy(src.as_ptr(), p, src.len(), "immutable_upload");
-                            // Match the old zeroed allocation's tail, up to Vulkan's 4-byte alignment.
-                            p.add(src.len()).write_bytes(0, src.len().next_multiple_of(4) - src.len());
-                            self.0.dev.unmap_memory(mem);
-                        }
-                        let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-                        self.0.st().bufs.insert(addr, (buf, src.len()));
-                        self.0.ps5_upload_bytes[0].fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(Buf::new(addr, src.len(), Mem { vk: self.0.clone(), buf, mem, addr, imported: None }));
-                    }
-                    Err(_) => unsafe { self.0.dev.destroy_buffer(buf, None); self.0.dev.free_memory(mem, None); },
-                }
-            }
-        }
-        let b = self.alloc(src.len())?;
-        self.htod(src, &b, 0)?;
-        if self.0.ps5 { self.0.ps5_upload_bytes[1].fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed); }
-        Ok(b)
-    }
-
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
-        if self.0.r7_trace { self.0.r7_commands.upload_bytes.fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed); }
-        ensure!(!dst.is_read_only(), "cannot write imported immutable GGUF weights");
-        ensure!(off.checked_add(src.len()).is_some_and(|end| end <= dst.len()), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
-        ensure!(st.rec.is_none(), "a host copy while recording a graph");
-        if src.is_empty() { return Ok(()); }
         if st.step_pos.is_some_and(|(a, _)| dst.addr() + off as u64 == a) { st.step_pos = None; }
         // A small copy goes inline into the open command buffer, with no staging round trip and no wait: the next
         // submit (a graph replay or a flush) carries it.
@@ -1728,6 +1174,7 @@ impl Backend for Vk {
         }
         // Larger copies fill `staging` front to back and wait only when it is full, so a run of uploads (experts
         // streamed in prefill) overlaps each copy on the GPU with the host filling the next.
+        ensure!(st.rec.is_none(), "a host copy while recording a graph");
         if st.beside {
             for (i, c) in src.chunks(STAGING).enumerate() {
                 if st.staged + c.len() > STAGING {
@@ -1737,7 +1184,7 @@ impl Backend for Vk {
                 let at = st.staged;
                 self.0.ring_wait(&mut st, at, c.len())?;
                 let (b, o) = st.find(dst.addr() + (off + i * STAGING) as u64, c.len())?;
-                unsafe { r13_host_copy(c.as_ptr(), (st.map + at) as *mut u8, c.len(), "staging_write") };
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
                 let cb = self.0.topen(&mut st)?;
                 let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
                 unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
@@ -1754,7 +1201,7 @@ impl Backend for Vk {
             let (b, o) = st.find(dst.addr() + (off + i * STAGING) as u64, c.len())?;
             let at = st.staged;
             self.0.ring_wait(&mut st, at, c.len())?;
-            unsafe { r13_host_copy(c.as_ptr(), (st.map + at) as *mut u8, c.len(), "staging_write") };
+            unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
@@ -1769,12 +1216,8 @@ impl Backend for Vk {
     }
 
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
-        if self.0.r7_trace { self.0.r7_commands.download_bytes.fetch_add(dst.len() as u64, std::sync::atomic::Ordering::Relaxed); }
-        ensure!(off.checked_add(dst.len()).is_some_and(|end| end <= src.len()), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
+        ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
         let mut st = self.0.st();
-        // Reject before recording any copy into a reusable graph. flush() alone
-        // is too late: the closure may handle the error and publish the graph.
-        ensure!(st.rec.is_none() && !st.batch, "host readback inside a graph or batch");
         for (i, c) in dst.chunks_mut(STAGING).enumerate() {
             let (b, o) = st.find(src.addr() + (off + i * STAGING) as u64, c.len())?;
             self.0.ring_wait(&mut st, 0, c.len())?;  // transfer-queue copies may still read staging
@@ -1783,26 +1226,17 @@ impl Backend for Vk {
             unsafe { self.0.dev.cmd_copy_buffer(cb, b, st.staging.0, &[r]) };
             self.0.barrier(cb, true);
             self.0.flush(&mut st)?;
-            unsafe { r13_host_copy(st.map as *const u8, c.as_mut_ptr(), c.len(), "staging_read") };
+            unsafe { std::ptr::copy_nonoverlapping(st.map as *const u8, c.as_mut_ptr(), c.len()) };
         }
         Ok(())
     }
 
     fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) -> anyhow::Result<()> {
-        if self.0.r7_trace { self.0.r7_commands.device_copy_bytes.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed); }
-        ensure!(!dst.is_read_only(), "cannot write imported immutable GGUF weights");
-        ensure!(src_off.checked_add(bytes).is_some_and(|end| end <= src.len())
-            && dst_off.checked_add(bytes).is_some_and(|end| end <= dst.len()), "dtod: {bytes} bytes out of range");
+        ensure!(src_off + bytes <= src.len() && dst_off + bytes <= dst.len(), "dtod: {bytes} bytes out of range");
         if bytes == 0 { return Ok(()); }
         let mut st = self.0.st();
         let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
-        // Vulkan copies are not memmove. Identical ranges need no command;
-        // partially overlapping regions of the same buffer are invalid.
-        if s == d {
-            if so == d_o { return Ok(()); }
-            ensure!(so.abs_diff(d_o) >= bytes as u64, "overlapping Vulkan device copy");
-        }
         let cb = self.0.cb(&mut st)?;
         unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
         if !st.batch { self.0.barrier(cb, false); }
@@ -1810,7 +1244,6 @@ impl Backend for Vk {
     }
 
     fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
-        ensure!(!dst.is_read_only(), "cannot clear imported immutable GGUF weights");
         let mut st = self.0.st();
         let (b, _) = st.find(dst.addr(), dst.len())?;
         let cb = self.0.cb(&mut st)?;
@@ -1820,43 +1253,44 @@ impl Backend for Vk {
     }
 
     /// Free from `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
+    /// On an iGPU (e.g. AMD Radeon 890M), `Inner::buffer` falls back from the small BIOS DEVICE_LOCAL carveout to the
+    /// unified HOST (GTT) heap, so sum all unique DEVICE+HOST heaps and cap `free` by available host RAM to avoid OOM.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         let m = &self.0.mem;
-        let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .context("no device-local heap")?;
-        let total = m.memory_heaps[h].size as usize;
-        if !self.0.budget { return Ok((total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum()), total)); }
-        let b = self.0.heap_budget();
-        if !self.0.ps5_gtt {
-            return Ok((self.0.heap_free(&b, h) as usize, total));
-        }
-        // Count each eligible non-local heap once, even if it has several HOST types.
-        // Do not add a second copy of a unified/device-local heap to the total.
-        let mut seen = [false; 16];
-        let (mut host_free, mut host_total) = (0u64, 0u64);
-        for t in &m.memory_types[..m.memory_type_count as usize] {
-            let i = t.heap_index as usize;
-            if seen[i] || m.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-                || !HOST.iter().any(|&want| t.property_flags.contains(want))
-                || !(t.property_flags & vk::MemoryPropertyFlags::from_raw(0xc0)).is_empty() { continue; }
-            seen[i] = true;
-            host_free = host_free.saturating_add(self.0.heap_free(&b, i));
-            host_total = host_total.saturating_add(m.memory_heaps[i].size);
-        }
-        let free = self.0.heap_free(&b, h).saturating_add(host_free.min(self.0.ps5_host_room()));
-        let total = (total as u64).saturating_add(host_total);
-        Ok((free.min(total) as usize, total as usize))
+        let heaps = if self.0.igpu {
+            igpu_heaps(m)
+        } else {
+            let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .context("no device-local heap")?;
+            vec![h]
+        };
+        anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
+        let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
+        let free = if !self.0.budget {
+            total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+        } else {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+            let _ = p;
+            heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+        };
+        let free = if self.0.igpu {
+            let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
+            capped.min(total)
+        } else {
+            free.min(total)
+        };
+        Ok((free, total))
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
+    fn batch_overlaps(&self) -> bool { true }
+
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        {
-            let mut st = self.0.st();
-            ensure!(!st.batch, "nested Vulkan batch");
-            st.batch = true;
-        }
+        self.0.st().batch = true;
         let r = f();
         let mut st = self.0.st();
         st.batch = false;
@@ -1868,18 +1302,26 @@ impl Backend for Vk {
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
     /// `f`'s dispatches are submitted without waiting for them; the compute submit after the next `beside` waits for them.
+    fn beside_active(&self) -> bool { self.0.tq.is_some() && self.0.st().beside }
+
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
-        {
+        let prev = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "beside inside a graph or batch");
             self.0.submit(&mut st, None, false)?;
             st.bwait = st.cval;
-            st.beside = true;
+            std::mem::replace(&mut st.beside, true)
+        };
+        struct Off<'a>(&'a Inner, bool);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.st().beside = self.1; }
         }
-        let r = f();
+        let r = {
+            let _off = Off(&self.0, prev);
+            f()
+        };
         let mut st = self.0.st();
-        st.beside = false;
         self.0.tsubmit(&mut st)?;
         self.0.submit(&mut st, None, false)?;
         let tv = st.tval;
@@ -1899,63 +1341,35 @@ impl Backend for Vk {
         Ok(())
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        // Reject nesting before changing keys in the enclosing recording.
-        {
-            let st = self.0.st();
-            ensure!(st.rec.is_none() && !st.batch && !st.beside, "nested graph or graph inside batch or beside");
-        }
-        // Lock Q8 before State, matching gemm_raw's lock order.
-        self.invalidate_q8_keys();
         let mut st = self.0.st();
-        ensure!(st.rec.is_none() && !st.batch && !st.beside, "nested graph or graph inside batch or beside");
-        if let Some(&g) = st.graphs.get(&key) {
-            if self.0.r7_trace { self.0.r7_commands.graph_reuse.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-            return self.0.enqueue_cb(&mut st, Some(g));
-        }
-        if std::env::var_os("STRATA_NO_GRAPH").is_some() {
-            drop(st);
-            let r = f();
-            self.invalidate_q8_keys();
-            return r;
-        }
+        if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
+        if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
         let c = unsafe { self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.gpool)
             .command_buffer_count(1)) }?[0];
-        if let Err(e) = unsafe { self.0.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)) } {
-            unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) };
-            return Err(e.into());
-        }
+        unsafe { self.0.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)) }?;
         st.rec = Some(c);
         if st.need_cond { self.0.cond_on(&mut st, c); }
         drop(st);
         let r = f();
-        self.invalidate_q8_keys();
         let mut st = self.0.st();
         st.rec = None;
         self.0.end_cond(&mut st, c);
-        // Failed recordings are not submitted. Free even if ending failed.
+        unsafe { self.0.dev.end_command_buffer(c) }?;
         if let Err(e) = r { unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) }; return Err(e); }
-        if let Err(e) = unsafe { self.0.dev.end_command_buffer(c) } {
-            unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) };
-            return Err(e.into());
-        }
         st.graphs.insert(key, c);
-        if self.0.r7_trace { self.0.r7_commands.graph_create.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         self.0.enqueue_cb(&mut st, Some(c))
     }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         let mut st = self.0.st();
-        ensure!(st.rec.is_none() && !st.batch, "graph drop inside graph or batch");
-        let Some(&c) = st.graphs.get(&key) else { return Ok(()) };
-        // Do not remove the only handle until the wait succeeds.
+        let Some(c) = st.graphs.remove(&key) else { return Ok(()) };
+        // The buffer may still be queued or running.
         self.0.flush(&mut st)?;
-        st.graphs.remove(&key);
         unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) };
         Ok(())
     }
     fn graph_clear(&self) -> anyhow::Result<()> {
         let mut st = self.0.st();
-        ensure!(st.rec.is_none() && !st.batch, "graph clear inside graph or batch");
         if st.graphs.is_empty() { return Ok(()) }
         self.0.flush(&mut st)?;
         let cs: Vec<_> = st.graphs.drain().map(|(_, c)| c).collect();
@@ -1972,11 +1386,11 @@ impl Backend for Vk {
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
-    fn kv_words(&self, n: usize) -> usize {
-        match self.0.kv_k_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_k_mode, n, hd)
     }
-    fn kv_words_v(&self, n: usize) -> usize {
-        match self.0.kv_v_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize {
+        crate::cuda::kv_mode_words(self.0.kv_v_mode, n, hd)
     }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -2010,8 +1424,7 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        let (kernel, wpb) = self.0.r2.gemv(nt, false);
-        self.run(kernel, &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
@@ -2025,8 +1438,7 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        let (kernel, wpb) = self.0.r2.gemv(nt, false);
-        self.run(kernel, &spec, [(a.rows + b.rows).div_ceil(wpb), 1, 1],
+        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
     fn supports_gemv_rows(&self) -> bool { true }
@@ -2042,8 +1454,7 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        let (kernel, wpb) = self.0.r2.gemv(nt, false);
-        self.run(kernel, &spec, [n_rows.div_ceil(wpb), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
@@ -2097,6 +1508,7 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
     }
@@ -2211,8 +1623,22 @@ impl Backend for Vk {
         ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
         self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
     }
+    fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
+    }
+    fn vit_bias(&self, y: u64, stride: usize, bias: u64, rows: usize, cols: usize, act: i32) -> anyhow::Result<()> {
+        self.run("vit_bias", &[], [cols.div_ceil(256), rows, 1], &[&y, &bias, &(stride as u32), &(cols as u32), &act])
+    }
+    fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
+        let ts = base.powf(-2.0 / (hd / 2) as f32);
+        self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
+    }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
+        // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
+        if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
+            return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
+        }
         self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
     }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {
@@ -2222,11 +1648,10 @@ impl Backend for Vk {
         ensure!(n_expert <= 512 && k <= 32, "ink_route: n_expert={n_expert} k={k}");
         self.run("ink_route", &[], [rows, 1, 1], &[&logits, &bias, &ids, &wts, &gu_sc, &dn_sc, &gsc_out, &(n_expert as u32), &(k as u32), &exp_scale])
     }
-    fn hadamard(&self, x: u64, u: u64, s: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
-        // ponytail: a block is one workgroup, and 128 invocations is what every Vulkan device takes; a larger block
-        // needs maxComputeWorkGroupInvocations checked.
-        ensure!(block <= 128, "prism.hadamard.block_size {block}: at most 128 on Vulkan");
-        self.run("hadamard", &[self.0.llama, block as u32], [n / block, rows, 1], &[&x, &u, &s, &out, &(n as u32), &(1.0 / (block as f32).sqrt())])
+    fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
+        // A block is one workgroup of at most 128 invocations (what every Vulkan device takes) and 16 KB of shared floats.
+        ensure!((2..=4096).contains(&block), "prism.hadamard.block_size {block}: 2 to 4096 on Vulkan");
+        self.run("hadamard", &[self.0.llama, block as u32, block.min(128) as u32], [n / block, rows, 1], &[&x, &u, &s, &perm, &out, &(n as u32), &(1.0 / (block as f32).sqrt())])
     }
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()> {
         self.run("ssm_gates", &[], [n.div_ceil(256), 1, 1], &[&beta, &g, &dt_bias, &a, &(n as u32), &(nv as u32)])
@@ -2265,7 +1690,6 @@ impl Backend for Vk {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
             _ => anyhow::bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)") };
         if t == 0 { return Ok(()); }
-        ensure!(nkv > 0 && nh >= nkv && nh % nkv == 0, "attention prefill: invalid head geometry {nh}/{nkv}");
         // A chunk's prefill attention is t * (pos + t) query-key pairs, which can grow past amdgpu's 10 s job timeout
         // at a long context. Cut it into query slices, each its own submit, so no one job runs that long. The budget
         // is query-key pairs per slice; STRATA_VK_ATTN_BUDGET overrides it (0 turns slicing off). 2^30 does not split
@@ -2277,24 +1701,6 @@ impl Backend for Vk {
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;
-        // Experimental prefix plus recent window. Decode keeps the full KV and original routing.
-        static SELECTIVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let recent = *SELECTIVE.get_or_init(|| std::env::var("STRATA_PS5_EXPERIMENT_ATTN_RECENT").ok()
-            .map(|v| v.parse().unwrap_or(0)));
-        let (win, prefix) = if let Some(recent) = recent {
-            ensure!(self.0.r5.wg == 1024 && self.0.kv_k_mode == 1 && self.0.kv_v_mode == 1,
-                "selective prefill requires PS5 R5-1024 and Q8 K/V");
-            ensure!((512..=65536).contains(&recent) && win == 0 && qm == 0 && sink == 0,
-                "selective prefill requires a 512..65536 recent window and ordinary global attention");
-            (recent, 512u32)
-        } else { (win, 0) };
-        static OLD_PAGES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        let old_pages = *OLD_PAGES.get_or_init(|| std::env::var("STRATA_PS5_EXPERIMENT_ATTN_OLD_PAGES").ok()
-            .map(|v| v.parse().unwrap_or(0)));
-        if let Some(pages) = old_pages {
-            ensure!(recent.is_some() && (1..=256).contains(&pages) && pos.saturating_add(t) <= 65536,
-                "historical page selection requires selective prefill, 1..256 old pages and context up to 64K");
-        }
         let default = if self.0.coop && self.0.llama == 0 { 1 << 28 } else { 1 << 25 };
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
         let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
@@ -2307,21 +1713,14 @@ impl Backend for Vk {
                 return self.run("attn_prefill_llama", &[0, hd as u32], [n, nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
             if !self.0.coop {
-                if self.0.r5.wg != 0 || self.0.dp_tile {
-                    // One workgroup: 8/16/32 (query, head) tasks of one KV head, sharing its K/V tile.
-                    // hper heads, bq queries each; separate head groups when GQA exceeds the task count.
+                if self.0.dp_tile {
+                    // One workgroup: 32 (query, head) tasks of one KV head, sharing a 32 KB K/V tile. hper query heads
+                    // per KV head, bq queries each; h groups when there are more than 32 heads per KV head.
                     let g = nh / nkv;
-                    let (kernel, tasks) = self.0.r5.kernel();
-                    let kernel = if old_pages.is_some() { "attn_prefill_ps5_select" } else { kernel };
-                    let hper = g.min(tasks);
-                    let bq = tasks / hper;
+                    let hper = g.min(32);
+                    let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    if self.0.r5.wg != 0 && !self.0.r5_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!("PS5 R5 attention dispatch: {kernel}");
-                    }
-                    let spec = [0, hd as u32, prefix, old_pages.unwrap_or(0)];
-                    let spec = &spec[..if old_pages.is_some() { 4 } else if prefix != 0 { 3 } else { 2 }];
-                    return self.run(kernel, spec, [n.div_ceil(bq), nkv * hgroups, 1],
+                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
@@ -2383,11 +1782,13 @@ impl Backend for Vk {
         self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS)?;
         Ok(xq)
     }
-    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        ensure!(off == 0, "vulkan: QSA under a sliding K/V window is not implemented");
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("qsa_pool", &[], [t / 4 + 1, 1, 1], &[&ik, &ring, &pool, &w, &step, &ts, &(t as u32), &(n_rot as u32), &eps])
     }
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize) -> anyhow::Result<()> {
+        // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
         self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
@@ -2395,7 +1796,8 @@ impl Backend for Vk {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
         self.run("router_topk", &[], [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
     }
-    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         self.run("moe_route", &[], [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
@@ -2414,9 +1816,7 @@ impl Backend for Vk {
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
         // Rows per workgroup as moe_gemv's rows per subgroup: each subgroup takes a slot.
-        let original = (2048 / cols).clamp(1, 8);
-        let (rpw, err) = (self.r11_rpw(ty, "STRATA_PS5_R11_DOWN_RPW", original)?, self.0.st().err.3);
-        if rpw != original { self.0.r6_mark(1 << 10, "r11_down_rpw"); }
+        let (rpw, err) = ((2048 / cols).clamp(1, 8), self.0.st().err.3);
         self.run("moe_down_combine", &self.wspec(ty), [rows.div_ceil(rpw), t, 1], &[&w, &slots, &xq, &(stride as u64), &x, &wh, &sh, &sg, &mb, &step,
             &err, &(rows as u32), &((cols / 256) as u32), &((t * k) as u32), &(k as u32), &(y_off as u32), &(rpw as u32)])?;
         if mb != 0 { self.0.skip_rest(&mut self.0.st())?; }
@@ -2439,23 +1839,73 @@ impl Vk {
             self.quant_xq(x, x_stride, cols, ntok, self.1.addr())?;
             self.1.addr()
         };
-        // Without rebuilt shaders the checked-in SPIR-V still contains the old shared
-        // flag race and truncated dedup list. Keep its correct single-slot path.
-        let max_nm = if cfg!(feature = "ps5-r2") {
-            match max_dup.min(17) {
-                0 | 1 => 1u32,
-                2..=4 => 4,
-                5..=8 => 8,
-                _ => 17,
-            }
-        } else { 1 };
+        let max_nm = match max_dup.min(17) {
+            0 | 1 => 1u32,
+            2..=4 => 4,
+            5..=8 => 8,
+            _ => 17,
+        };
         let spec = [&ws[..], &[max_nm]].concat();
-        let original = if max_nm > 1 { 1 } else { (4096 / cols).max(1) };
-        let rpw = if max_nm == 1 && ntok == 1 { self.r11_rpw(ty, "STRATA_PS5_R11_GEMV_RPW", original)? } else { original };
-        if rpw != original { self.0.r6_mark(1 << 11, "r11_gemv_rpw"); }
+        let rpw = if max_nm > 1 { 1 } else { (4096 / cols).max(1) };
         let z = if pair.is_some() { 2 } else { 1 };
-        let (kernel, wpb) = self.0.r2.gemv(if max_nm == 1 && ntok == 1 { 1 } else { 2 }, true);
-        self.run(kernel, &spec, [rows.div_ceil(wpb * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+        self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
     }
 }
+
+/// Unique Vulkan heap indices usable by `DEVICE` or `HOST` allocations on an integrated GPU (excluding AMD uncached
+/// flags 0xc0). Matches `Inner::buffer`'s fallback from `DEVICE` to `HOST` on APUs with a small BIOS VRAM carveout.
+fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
+    let mut heaps = Vec::new();
+    for i in 0..m.memory_type_count as usize {
+        let mt = m.memory_types[i];
+        let h = mt.heap_index as usize;
+        if h < m.memory_heap_count as usize
+            && DEVICE.iter().chain(HOST.iter()).any(|&w| ok(mt.property_flags, w))
+            && !heaps.contains(&h)
+        {
+            heaps.push(h);
+        }
+    }
+    heaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 512 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 256 << 20, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_type_count = 5;
+        // Heap 0: DEVICE_LOCAL (512 MB BIOS carveout on Radeon 890M)
+        m.memory_types[0] = vk::MemoryType { property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL, heap_index: 0 };
+        // Heap 0 duplicate: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[1] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 0,
+        };
+        // Heap 1: GTT HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (16 GB unified LPDDR)
+        m.memory_types[2] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 1,
+        };
+        // Heap 2: AMD device-coherent / uncached only (flags 0xc0) — must be excluded
+        m.memory_types[3] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::from_raw(0xc6),
+            heap_index: 2,
+        };
+        // Heap 1 duplicate: HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[4] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 1,
+        };
+        assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+}
+

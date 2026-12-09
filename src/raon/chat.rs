@@ -145,12 +145,16 @@ fn decode(
     m: &mut RaonModel,
     mut df: Option<&mut RaonDFlash>,
     tok: &Tokenizer,
+    lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
     n: usize,
+    drafts: &mut (usize, usize),
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
-    let spec_on = std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    // A grammar or bias checks each token, so the drafts are off then.
+    let spec_on = lim.is_none() && std::env::var("STRATA_RAON_SPEC").ok().as_deref() != Some("0");
+    if lim.is_some() { df = None; }
     let (mut out, mut shown) = (Vec::new(), 0);
     let mut emit = |out: &[u32], shown: &mut usize| -> bool {
         let s = tok.decode(out).unwrap_or_default();
@@ -161,7 +165,7 @@ fn decode(
         true
     };
     while out.len() < n {
-        let next = crate::ops::argmax(&logits) as u32;
+        let next = if lim.is_some() { crate::grammar::greedy(lim, &mut logits) } else { crate::ops::argmax(&logits) as u32 };
         if eos.contains(&next) { return (out, true); }
         out.push(next);
         if !emit(&out, &mut shown) { break; }
@@ -182,6 +186,8 @@ fn decode(
             let t2 = std::time::Instant::now();
             if !draft.is_empty() {
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
+                drafts.0 += draft.len();
+                drafts.1 += accepted.len();
                 if std::env::var_os("STRATA_RAON_PROF").is_some() {
                     eprintln!(
                         "dflash: acc={}/{} commit={:.1}ms draft={:.1}ms verify={:.1}ms",
@@ -205,6 +211,8 @@ fn decode(
             let (draft, order) = crate::ngram::suffix_draft_with_order(&m.toks, next, max_d, &eos);
             if draft.len() >= 2 && order >= 3 {
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
+                drafts.0 += draft.len();
+                drafts.1 += accepted.len();
                 logits = next_logits;
                 for t in accepted {
                     out.push(t);
@@ -237,7 +245,8 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) ->
     let ids = tok.encode(prompt)?;
     anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     let logits = m.prefill(&ids);
-    decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+    let mut drafts = (0, 0);
+    decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
     println!();
     Ok(())
 }
@@ -277,7 +286,8 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
             0
         };
         let logits = m.prefill(&ids[keep..]);
-        let (out, _) = decode(&mut m, df.as_mut(), &tok, logits, n.min(max_ctx - ids.len()), show);
+        let mut drafts = (0, 0);
+        let (out, _) = decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
         println!();
         let reply = tok.decode(&out).unwrap_or_default();
         let stored = if think { format!("{THINK_OPEN}{reply}") } else { reply };
@@ -291,6 +301,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     use serde_json::json;
     gpu_defaults();
     let mut m = RaonModel::new(g)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let think = q.think.unwrap_or(false);
@@ -298,24 +309,24 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let ids = tok.encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
             .ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+        let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream {
-            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
-        }
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
         let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
-        let mut hold = crate::chat::Hold::new(tools, vec![]).tagged(CALL_TAG);
+        let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL_TAG);
         let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode(&mut m, None, &tok, logits, n, |p| {
+        let mut drafts = (0, 0);
+        let (out, stopped) = decode(&mut m, None, &tok, &mut lim, logits, n, &mut drafts, |p| {
             let t = hold.push(p);
-            !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
+            (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
         let calls = if tools { parse_calls(&hold.text) } else { None };
-        let done = if calls.is_some() { "tool_calls" } else if stopped { "stop" } else { "length" };
+        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
             let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
@@ -324,7 +335,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             }).collect();
             if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
         };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done };
+        let drafts = crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::None, true), (0, 0), drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

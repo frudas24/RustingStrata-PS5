@@ -3,15 +3,15 @@
 //! The cap bounds memory the process owns outright (baked tensors, LoRA factors, parked conversation states). The
 //! mmapped GGUF is page cache the OS can evict, so a model larger than RAM still loads and streams.
 
-/// Total physical RAM in bytes, capped by visible Linux cgroup limits when lower.
+/// Total physical RAM in bytes, or `None` if undetectable. On Linux the memory limit of the process's cgroup when it
+/// is lower: a container sees the host's MemTotal (issue #132), and its page cache counts toward the limit.
 pub fn total_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
         if let Some(k) = kb {
-            let bytes = k.checked_mul(1024)?;
-            return Some(cgroup_limits().0.map_or(bytes, |c| c.min(bytes)));
+            return Some(cgroup_limit().map_or(k << 10, |c| c.min(k << 10)));
         }
     }
     #[cfg(windows)]
@@ -36,72 +36,50 @@ pub fn total_ram() -> Option<u64> {
     None
 }
 
-/// Linux's estimate of RAM that can be reclaimed without swapping. Unlike total_ram,
-/// this includes reclaimable file cache and reflects the current workload.
+/// RAM that programs can still take (Linux MemAvailable or Windows ullAvailPhys), or `None`.
 pub fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let m = std::fs::read_to_string("/proc/meminfo").ok()?;
-        return m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim()
-            .strip_suffix("kB")?.trim().parse::<u64>().ok()?.checked_mul(1024));
+        return m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map(|k| k << 10);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus {
+            len: u32,
+            load: u32,
+            total: u64,
+            avail: u64,
+            rest: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(m: *mut MemStatus) -> i32;
+        }
+        let mut m = MemStatus { len: size_of::<MemStatus>() as u32, load: 0, total: 0, avail: 0, rest: [0; 5] };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.avail > 0 {
+            return Some(m.avail);
+        }
+    }
+    #[allow(unreachable_code)]
     None
 }
 
-/// Visible cgroup limits and conservative allocation headroom. Standard Linux mounts only;
-/// an ancestor hidden by a container namespace is not observable.
+/// The memory limit of this process's cgroup: v2 `memory.max` of its own cgroup or one above it (a container sees
+/// its own as the root), else v1 `memory.limit_in_bytes`. `None` without a limit.
 #[cfg(target_os = "linux")]
-fn cgroup_limits() -> (Option<u64>, Option<u64>) {
-    let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    cgroup_limits_at(std::path::Path::new("/sys/fs/cgroup"), &membership)
-}
-
-#[cfg(target_os = "linux")]
-fn cgroup_limits_at(root: &std::path::Path, membership: &str) -> (Option<u64>, Option<u64>) {
-    use std::path::{Component, Path};
-    let read = |p: &Path| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
-    let mut limit: Option<u64> = None;
-    let mut headroom: Option<u64> = None;
-    let mut scan = |base: &Path, own: &str, max: &str, current: &str| {
-        let mut dir = base.to_path_buf();
-        for c in Path::new(own).components() {
-            match c {
-                Component::Normal(n) => dir.push(n),
-                Component::RootDir | Component::CurDir => {},
-                _ => { dir = base.to_path_buf(); break; }
-            }
-        }
-        loop {
-            if let Some(v) = read(&dir.join(max)) {
-                limit = Some(limit.map_or(v, |l| l.min(v)));
-                if let Some(used) = read(&dir.join(current)) {
-                    let room = v.saturating_sub(used);
-                    headroom = Some(headroom.map_or(room, |h| h.min(room)));
-                }
-            }
-            if dir == base || !dir.pop() || !dir.starts_with(base) { break; }
-        }
-    };
-    if let Some(own) = membership.lines().find_map(|l| l.strip_prefix("0::")) {
-        scan(root, own, "memory.max", "memory.current");
-    } else if let Some(own) = membership.lines().find_map(|l| {
-        let mut fields = l.splitn(3, ':');
-        fields.next()?;
-        fields.next()?.split(',').any(|v| v == "memory").then(|| fields.next()).flatten()
-    }) {
-        scan(&root.join("memory"), own, "memory.limit_in_bytes", "memory.usage_in_bytes");
+fn cgroup_limit() -> Option<u64> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()
+        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned))).unwrap_or_default();
+    let mut dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{}", own.trim_end_matches('/')));
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    let mut lim: Option<u64> = None;
+    loop {
+        if let Some(v) = read(dir.join("memory.max")) { lim = Some(lim.map_or(v, |l| l.min(v))); }
+        if !dir.pop() || !dir.starts_with("/sys/fs/cgroup") { break; }
     }
-    (limit, headroom)
-}
-
-/// Conservative budget for new owned allocations, not the PS5 heap budget.
-/// Cgroup usage includes page cache: this can reject allocations that reclaim could fit.
-pub fn allocation_headroom() -> Option<u64> {
-    let available = available_ram();
-    #[cfg(target_os = "linux")]
-    if let Some(room) = cgroup_limits().1 { return Some(available.map_or(room, |a| a.min(room))); }
-    available
+    lim.or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes".into()))
 }
 
 /// Usable cap in bytes: `max_ram` if nonzero, else `total - margin`. `None` means unlimited (RAM undetectable).
@@ -123,19 +101,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn cgroup_ancestors_and_headroom() {
-        let root = std::env::temp_dir().join(format!("strata-cgroup-u1-{}", std::process::id()));
-        let child = root.join("outer/inner");
-        std::fs::create_dir_all(&child).unwrap();
-        for (p, v) in [("memory.max", "max"), ("outer/memory.max", "1000"), ("outer/memory.current", "900"),
-            ("outer/inner/memory.max", "500"), ("outer/inner/memory.current", "100")] {
-            std::fs::write(root.join(p), v).unwrap();
-        }
-        assert_eq!(cgroup_limits_at(&root, "0::/outer/inner"), (Some(500), Some(100)));
-        assert_eq!(cgroup_limits_at(&root, "0::/../../outer"), (None, None));
-        std::fs::write(child.join("memory.current"), "600").unwrap();
-        assert_eq!(cgroup_limits_at(&root, "0::/outer/inner"), (Some(500), Some(0)));
-        std::fs::remove_dir_all(root).unwrap();
+    fn cgroup_limit_caps_total() {
+        if let (Some(t), Some(c)) = (total_ram(), cgroup_limit()) { assert!(t <= c); }
     }
 
     #[test]

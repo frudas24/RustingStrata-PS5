@@ -20,6 +20,20 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
+/// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
+#[test]
+fn device_timer_reads_back() {
+    for (bk, g) in common::backends() {
+        let Some(mut t) = g.device_timer().unwrap() else { continue };
+        let a = g.zeros::<f32>(1 << 20).unwrap();
+        g.memset(&a).unwrap();
+        t.stop().unwrap();
+        let d = t.elapsed().unwrap();
+        assert!(d < std::time::Duration::from_secs(10), "{bk}: {d:?}");
+    }
+}
+
 #[test]
 fn large_copies_round_trip() {
     for (bk, g) in common::backends() {
@@ -103,7 +117,7 @@ fn shared_memory_refusal_names_kernel_spec_bytes_and_limit() {
 #[test]
 fn preflight_of_the_reference_model() {
     let Some(model) = common::model_path() else { return };
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gg = rusting_strata::gguf::Gguf::open(&model).unwrap();
     let types = rusting_strata::gpu_model::gpu_weight_types(&gg);
     assert!(!types.is_empty(), "no GPU weight type in {}", model.display());
@@ -176,50 +190,6 @@ fn batched_quantized_gemm_uses_prepared_x() {
     }
 }
 
-/// Run explicitly on the console. Do not let common::backends() silently skip a missing Vulkan device.
-#[test]
-#[ignore = "requires the AMD Vulkan device; run tools/ps5/test.sh --gpu"]
-fn ps5_fresh_upload_roundtrip_and_compute() {
-    use rusting_strata::backend::Backend;
-    let g = rusting_strata::vulkan::Vk::new(0).expect("PS5 Vulkan device required");
-    let n = 32769usize; // > 64 KiB, not a round workgroup size
-    let x: Vec<f32> = (0..n).map(|i| (i % 251) as f32 - 125.0).collect();
-    let bytes: Vec<u8> = x.iter().flat_map(|f| f.to_le_bytes()).collect();
-    let a = g.upload_bytes(&bytes).unwrap();
-    let mut copy = vec![0u8; bytes.len()];
-    let b = g.alloc(bytes.len()).unwrap();
-    g.add(b.addr(), a.addr(), n).unwrap();
-    g.dtoh(&b, 0, &mut copy).unwrap();
-    assert_eq!(copy, bytes, "compute must see host writes on its first dispatch");
-    g.dtoh(&a, 0, &mut copy).unwrap();
-    assert_eq!(copy, bytes);
-    let (free, total) = g.mem_info().unwrap();
-    assert!(free <= total);
-}
-
-/// Cross the bounded conversion chunk and verify the original F16 -> F32 representation.
-#[test]
-#[ignore = "requires the AMD Vulkan device; run tools/ps5/test.sh --gpu"]
-fn ps5_f16_streamed_upload_matches() {
-    use rusting_strata::{backend::Backend, quant::GgmlType, weights::Tensor};
-    let g = rusting_strata::vulkan::Vk::new(0).expect("PS5 Vulkan device required");
-    let (rows, cols) = (32769usize, 32usize);
-    let bytes: Vec<u8> = (0..rows).flat_map(|r| {
-        let h = if r % 2 == 0 { [0u8, 0x3c] } else { [0u8, 0x40] }; // 1 or 2
-        (0..cols).flat_map(move |_| h)
-    }).collect();
-    let w = g.upload(&Tensor { ty: GgmlType::F16, rows, cols, data: &bytes, scale: 1.0 }).unwrap();
-    assert_eq!(w.ty, GgmlType::F32);
-    let x = g.upload_bytes(&[1.0f32; 32].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-    let y = g.alloc(rows * 4).unwrap();
-    g.gemv(&w, x.addr(), y.addr()).unwrap();
-    let mut out = vec![0u8; rows * 4];
-    g.dtoh(&y, 0, &mut out).unwrap();
-    for (r, b) in out.chunks_exact(4).enumerate() {
-        assert_eq!(f32::from_le_bytes(b.try_into().unwrap()), if r % 2 == 0 { 32.0 } else { 64.0 });
-    }
-}
-
 /// Q8_0 dense GEMM speed for batched-decode widths (`--ignored`): GB/s of weight read per call.
 #[test]
 #[ignore]
@@ -261,6 +231,44 @@ fn gemm_speed() {
                     println!("gemm_speed {bk} {rows}x{cols} n {n:2} {}: {us:7.1} us, {:5.0} GB/s", if flag == 0 { "plain  " } else { "batched" }, data.len() as f64 / us / 1e3);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20; // 1 MiB (> RING_MIN so htod exercises host_is_pinned)
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let pinned = g.pin_host_rw(&dst).unwrap();
+        if bk == "cuda" {
+            assert!(pinned, "cuda pin_host_rw must succeed on host Vec");
+            // Re-pinning the same range must hit the existing (addr, len) record without overflow or error.
+            assert!(g.pin_host_rw(&dst).unwrap());
+        }
+        let dev = g.alloc(len).unwrap();
+        // Exercise htod from the pinned rw buffer too (checks host_is_pinned on self.pinned).
+        g.htod(&dst, &dev, 0).unwrap();
+        g.htod(&src, &dev, 0).unwrap();
+        g.dtoh_async(&dev, 0, &mut dst).unwrap();
+        g.sync().unwrap();
+        assert_eq!(dst, src, "{bk} dtoh_async roundtrip mismatch");
+        g.unpin_host(&dst);
+
+        assert!(!g.beside_active(), "{bk} beside_active outside beside");
+        if g.beside_overlaps() {
+            g.beside(&mut || {
+                assert!(g.beside_active(), "{bk} beside_active in outer beside");
+                g.beside(&mut || {
+                    assert!(g.beside_active(), "{bk} beside_active in nested beside");
+                    Ok(())
+                })?;
+                assert!(g.beside_active(), "{bk} beside_active restored after nested beside");
+                Ok(())
+            }).unwrap();
+            g.beside_join().unwrap();
+            assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
         }
     }
 }

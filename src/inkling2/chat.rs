@@ -42,13 +42,9 @@ impl Inkling2Opts {
         };
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
-        m.spec_draft_max = if self.ngram_cfg.is_enabled() {
-            self.ngram_cfg.draft_max
-        } else if self.ngram_cfg.draft_max != 16 {
-            self.ngram_cfg.draft_max
-        } else {
-            3
-        };
+        // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
+        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
+        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
             cfg.n_vocab = m.cfg.n_vocab;
@@ -155,11 +151,11 @@ pub fn render_with_effort(msgs: &[Msg], tools: &[Json], effort_level: &str) -> S
     s
 }
 
-/// Render a user or tool message, splitting any `<image>` markers or `m.images` into
+/// Render a user or tool message, splitting any image marks (`chat::IMAGE_MARK`) or `m.images` into
 /// `<|message_user|><|content_image|><|unused_200054|><|end_message|>` blocks per the GGUF Jinja template.
 fn render_user_or_tool(s: &mut String, rtok: &str, content: &str, n_images: usize) {
-    if content.contains("<image>") {
-        let parts: Vec<&str> = content.split("<image>").collect();
+    if content.contains(crate::chat::IMAGE_MARK) {
+        let parts: Vec<&str> = content.split(crate::chat::IMAGE_MARK).collect();
         for (i, part) in parts.iter().enumerate() {
             if i > 0 { *s += &format!("{rtok}{IMAGE}{IMAGE_PAD}{END}"); }
             if !part.is_empty() || (parts.len() == 1 && n_images == 0) {
@@ -470,7 +466,7 @@ pub fn chat_image_opts(
         if line.is_empty() { continue; }
         let first_turn = m.toks.is_empty();
         let text = if first_turn {
-            let mut u = Msg::new("user", line);
+            let mut u = Msg::new("user", &line.replace("<image>", crate::chat::IMAGE_MARK));
             if let Some((grids, _)) = images && !line.contains("<image>") {
                 u.images = vec![String::new(); grids.len()];
             }
@@ -511,29 +507,47 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
-    let mut turn_ckpt: Option<(Checkpoint, Vec<f32>)> = None;
+    // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
+    // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
+    let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
+    let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
-        let (mut grids, mut embs) = (vec![], vec![]);
+        let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
+        let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
-            let p = projector.as_ref().context("this server has no --mmproj")?;
-            let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
-            grids.push((nx, ny));
-            embs.push(feats);
+            let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
+            let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
+                Some(e) => e.clone(),
+                None => {
+                    let p = projector.as_ref().context("this server has no --mmproj")?;
+                    let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
+                    ((nx, ny), feats)
+                }
+            };
+            grids.push(e.0);
+            embs.push(e.1.clone());
+            hashes.push(h);
+            fresh.insert(h, e);
         }
+        encoded = fresh;
         let has_images = !grids.is_empty();
         let seq = prompt_seq(tok, &render_with_effort(&q.messages, &q.tools, &effort), has_images.then_some((&grids[..], &embs[..])))?;
         let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
         ensure!(!ids.is_empty(), "cannot encode prompt");
         ensure!(ids.len() < m.max_ctx, "{}", crate::serve::too_long(ids.len(), m.max_ctx));
+        // Images that start before `k` must be the cached ones.
+        let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
+        let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
-        if q.stream && !q.head_sent { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
-        let (keep, logits) = crate::serve::alive(c, q.stream, || if !has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             (k, m.prefill_embds(&seq[k..]))
-        } else if !has_images && let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) {
+        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
             let k = ck.toks.len();
             m.restore(ck);
             (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
@@ -541,7 +555,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             m.reset();
             (0, m.prefill_embds(&seq))
         });
-        turn_ckpt = (!has_images).then(|| (m.checkpoint(), logits.clone()));
+        cur_imgs = hashes;
+        ckpt_imgs = cur_imgs.clone();
+        turn_ckpt = Some((m.checkpoint(), logits.clone()));
         let prefill_s = t.elapsed().as_secs_f64();
 
         let mut smp = opts.sampler.clone();
@@ -565,6 +581,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
+        let d0 = m.drafts;
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
@@ -583,7 +600,12 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done };
+        let kind = crate::serve::draft_kind(
+            if m.dspark.is_some() { crate::serve::DraftModel::Dspark } else { crate::serve::DraftModel::None },
+            crate::serve::ngram_enabled(m.ngram.as_ref()),
+        );
+        let drafts = crate::serve::draft_delta(kind, d0, m.drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

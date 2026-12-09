@@ -52,10 +52,10 @@ array  ::=
 string ::=
   "\"" (
     [^"\\\x7F\x00-\x1F] |
-    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
+    "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
   )* "\"" ws
 
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 
 # Optional space: by convention, applied in this grammar after literal chars when allowed
 ws ::= | " " | "\n" [ \t]{0,20}
@@ -66,8 +66,8 @@ const JSON_RULES: &str = r#"
 value  ::= object | array | string | number | ("true" | "false" | "null") ws
 object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
 array  ::= "[" ws ( value ("," ws value)* )? "]" ws
-string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [0-9]{0,15})? ws
 integer ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ws
 boolean ::= ("true" | "false") ws
 null ::= "null" ws
@@ -109,9 +109,10 @@ impl<'de> serde::Deserialize<'de> for Json {
 static NULL: Json = Json::Leaf(Value::Null);
 
 impl Json {
-    pub fn get(&self, k: &str) -> &Json {
-        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map_or(&NULL, |(_, v)| v), _ => &NULL }
+    fn get_opt(&self, k: &str) -> Option<&Json> {
+        match self { Json::Map(m) => m.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v), _ => None }
     }
+    pub fn get(&self, k: &str) -> &Json { self.get_opt(k).unwrap_or(&NULL) }
     fn str(&self) -> Option<&str> { if let Json::Leaf(Value::String(s)) = self { Some(s) } else { None } }
     fn null(&self) -> bool { matches!(self, Json::Leaf(Value::Null)) }
     fn opt(&self) -> Option<&Json> { (!self.null()).then_some(self) }
@@ -129,8 +130,8 @@ impl Json {
         p.strip_prefix('/')?.split('/').try_fold(self, |j, t| {
             let t = t.replace("~1", "/").replace("~0", "~");
             match j {
-                Json::Map(_) => j.opt().map(|j| j.get(&t)).and_then(Json::opt),
-                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)),
+                Json::Map(_) => j.get_opt(&t).and_then(Json::opt),
+                Json::List(l) => t.parse::<usize>().ok().and_then(|i| l.get(i)).and_then(Json::opt),
                 Json::Leaf(_) => None,
             }
         })
@@ -215,7 +216,7 @@ impl<'a> Schema<'a> {
             self.rules[i] = self.rule(target)?;
             return Ok(format!("s{i}"));
         }
-        if let Some(c) = s.get("const").opt() { return Ok(Self::lit(c)); }
+        if let Some(c) = s.get_opt("const") { return Ok(Self::lit(c)); }
         if let Some(e) = s.get("enum").opt() {
             let Json::List(e) = e else { bail!("response_format: enum must be a non-empty array") };
             ensure!(!e.is_empty(), "response_format: enum must be a non-empty array");
@@ -554,8 +555,15 @@ impl Grammar {
     /// Whether some top could match a character from `lo` to `hi` (the start of a character split across tokens).
     fn may(&self, stacks: &[Vec<(usize, usize, usize)>], lo: u32, hi: u32) -> bool {
         stacks.iter().any(|st| st.last().is_some_and(|&(r, a, e)| match &self.rules[r][a][e] {
-            Elem::Chars(false, rs) => rs.iter().any(|&(l, h)| l <= hi && h >= lo),
-            Elem::Chars(true, rs) => !rs.iter().any(|&(l, h)| l <= lo && h >= hi),
+            Elem::Chars(false, rs) => rs.iter().any(|&(l, h)| l <= h && l <= hi && h >= lo),
+            Elem::Chars(true, rs) => {
+                let mut cur = lo;
+                while let Some(&(_, h)) = rs.iter().filter(|&&(l, h)| l <= h && l <= cur && h >= cur).max_by_key(|&&(_, h)| h) {
+                    if h >= hi { return false; }
+                    cur = h + 1;
+                }
+                true
+            }
             Elem::Rule(_) => false,
         }))
     }
@@ -579,7 +587,9 @@ impl Grammar {
             let least = [0, 0, 0x80, 0x800, 0x10000][n];
             if have < n {
                 let k = 6 * (n - have) as u32;
-                let (lo, hi) = ((c << k).max(least), ((c << k) | ((1 << k) - 1)).min(0x10ffff));
+                let (lo, mut hi) = ((c << k).max(least), ((c << k) | ((1 << k) - 1)).min(0x10ffff));
+                // Surrogates (U+D800..=U+DFFF) sit at the top of 0xED's range and have no valid UTF-8 completion.
+                if lo < 0xe000 && hi >= 0xd800 { hi = 0xd7ff; }
                 return (lo <= hi && self.may(&cur, lo, hi)).then(|| (cur.into_owned(), buf[i..].to_vec()));
             }
             if c < least || c > 0x10ffff || (0xd800..0xe000).contains(&c) { return None; }
@@ -602,6 +612,9 @@ pub struct Constraint {
     gram: Option<Matcher>,
     /// The tokens that end the reply, which the grammar allows once it is complete.
     pub eos: Vec<u32>,
+    /// `</think>` while the reply is still reasoning: the grammar holds for the answer after it (as llama.cpp's), so
+    /// a thinking model can think before a constrained answer and the answer is not read as reasoning.
+    wait: Option<u32>,
 }
 
 impl std::fmt::Debug for Constraint {
@@ -630,8 +643,16 @@ impl Constraint {
             let stacks = g.start();
             Matcher { g, stacks, part: vec![], bytes: tok.grammar_bytes() }
         });
-        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids() }))
+        Ok(Some(Constraint { bias: b, gram, eos: tok.eos_ids(), wait: None }))
     }
+
+    /// The reply starts inside a think block that `close` ends: the grammar waits for it.
+    pub fn after_think(&mut self, close: u32) {
+        if self.gram.is_some() { self.wait = Some(close); }
+    }
+
+    /// Whether the grammar still waits for the end of the think block.
+    pub fn waiting(&self) -> bool { self.wait.is_some() }
 
     pub fn add_bias(&self, l: &mut [f32]) {
         for &(t, b) in &self.bias { if let Some(x) = l.get_mut(t as usize) { *x += b; } }
@@ -643,6 +664,7 @@ impl Constraint {
 
     fn allows_in(&self, t: u32, steps: &mut usize) -> bool {
         let Some(m) = &self.gram else { return true };
+        if self.wait.is_some() { return true; }
         if self.eos.contains(&t) { return m.part.is_empty() && m.stacks.iter().any(Vec::is_empty); }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
         !b.is_empty() && m.g.feed(&m.stacks, &m.part, b, steps).is_some()
@@ -651,7 +673,7 @@ impl Constraint {
     /// Sets the logits of the tokens the grammar does not allow to -inf.
     /// ponytail: one walk of the whole vocabulary (about 10 ms for 150K tokens); a token trie if that matters.
     pub fn mask(&self, l: &mut [f32]) {
-        if self.gram.is_none() { return; }
+        if self.gram.is_none() || self.wait.is_some() { return; }
         let mut steps = MASK_STEPS;
         for (t, x) in l.iter_mut().enumerate() {
             // Each token gets at most its own budget, taken from what the mask has left.
@@ -670,6 +692,10 @@ impl Constraint {
 
     /// The reply got token `t`.
     pub fn accept(&mut self, t: u32) {
+        if let Some(close) = self.wait {
+            if t == close { self.wait = None; }
+            return;
+        }
         let Some(m) = &mut self.gram else { return };
         if self.eos.contains(&t) { return; }
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
@@ -692,6 +718,26 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `after_think`: inside the think block every token goes; from `</think>` on the grammar holds.
+    #[test]
+    fn grammar_waits_for_think_close() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        // tokens: 0 "{", 1 "}", 2 "hello", 3 `</think>` (special: no bytes), 4 end of turn
+        let bytes = Arc::new(vec![b"{".to_vec(), b"}".to_vec(), b"hello".to_vec(), vec![], vec![]]);
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![4], wait: None };
+        c.after_think(3);
+        assert!(c.allows(2) && c.allows(3));
+        c.accept(2);
+        c.accept(3);
+        assert!(!c.allows(2) && c.allows(0) && !c.allows(4));
+        let mut l = vec![0.0; 5];
+        c.mask(&mut l);
+        assert!(l[2] == f32::NEG_INFINITY && l[0] == 0.0);
+        c.accept(0);
+        c.accept(1);
+        assert!(c.allows(4));
+    }
 
     /// Whether the grammar takes `s` whole.
     fn full(g: &Grammar, s: &str) -> bool {
@@ -751,6 +797,28 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": {
             "type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/n"}, {"type": "null"}]}}, "required": ["next"]}}}}}"##);
         assert!(full(&g, r#"{"next": {"next": null}}"#) && !full(&g, "{}"));
+        // Explicit `"const": null` must match only `null`, not any JSON value.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"err": {"const": null}, "val": {"anyOf": [{"type": "string"}, {"const": null}]}},
+            "required": ["err", "val"]}}}"##);
+        assert!(full(&g, r#"{"err": null, "val": null}"#));
+        assert!(full(&g, r#"{"err": null, "val": "ok"}"#));
+        assert!(!full(&g, r#"{"err": 1, "val": null}"#), "const: null must reject non-null");
+        assert!(!full(&g, r#"{"err": "x", "val": null}"#), "const: null must reject strings");
+        assert!(!full(&g, r#"{"err": null, "val": 123}"#), "anyOf string|const:null must reject numbers");
+        // RFC 8259 escaped slashes and exponents containing zero digits in schema-derived JSON rules.
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "scale": {"type": "number"}},
+            "required": ["url", "scale"]}}}"##);
+        assert!(full(&g, r#"{"url": "https:\/\/example.com\/a", "scale": 1e10}"#));
+        assert!(full(&g, r#"{"url": "<\/script>", "scale": 2.5e-10}"#));
+        // A $ref pointing to a null definition (in a map or list) must be rejected as unresolved.
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/n", "$defs": {"n": null}}}}"##).is_err());
+        assert!(rv(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [null]}}}}"##).is_err());
+        let g = rf(r##"{"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/arr/0", "$defs": {"arr": [{"type": "string"}]}}}}"##);
+        assert!(full(&g, r#""ok""#) && !full(&g, "123"));
         // A large const repeated through $refs, and a $ref chain past the depth bound, are refused.
         let big = "x".repeat(4000);
         let refs = vec![r##"{"$ref": "#/$defs/a"}"##; 100].join(",");
@@ -764,7 +832,7 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
     #[test]
     fn json_grammar() {
         let g = Grammar::parse(JSON_GBNF).unwrap();
-        assert!(full(&g, r#"{"a": [1, -2.5e3, true, null], "b": {"c": "x\"é ✓"}}"#));
+        assert!(full(&g, r#"{"a": [1, -2.5e3, 1e10, 1e-10, 3e100, true, null], "b": {"c": "x\"\/é ✓"}}"#));
         assert!(full(&g, "{}"));
         assert!(!full(&g, r#"{"a": 1,}"#));
         assert!(!full(&g, "[1]"));
@@ -779,6 +847,88 @@ item ::= "- " [^\r\n\x0b\x0c\x85  ]+ "\n"
         assert_eq!(p, [0xc3]);
         assert!(g.feed(&s2, &p, &[0xa9], &mut STEPS.clone()).is_some_and(|(_, p)| p.is_empty()));
         assert!(g.feed(&st, &[], b"{\xc3", &mut STEPS.clone()).is_none());
+    }
+
+    #[test]
+    fn utf8_surrogate_prefix_is_rejected_before_deadlocking() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        let st = g.start();
+        let (s1, p) = g.feed(&st, &[], b"{\"", &mut STEPS.clone()).unwrap();
+        assert!(p.is_empty());
+
+        // Korean Hangul "한" (U+D55C = ED 95 9C) shares lead byte 0xED with UTF-8 surrogates and must still work split.
+        let (s2, p1) = g.feed(&s1, &[], &[0xed], &mut STEPS.clone()).unwrap();
+        assert_eq!(p1, [0xed]);
+        let (s3, p2) = g.feed(&s2, &p1, &[0x95], &mut STEPS.clone()).unwrap();
+        assert_eq!(p2, [0xed, 0x95]);
+        assert!(g.feed(&s3, &p2, &[0x9c], &mut STEPS.clone()).is_some_and(|(_, p)| p.is_empty()));
+
+        // Every 2-byte surrogate prefix (ED A0..=BF) has no valid UTF-8 completion and must be rejected immediately,
+        // both in one token and split across tokens, so constrained decoding cannot enter an all--inf deadlock.
+        for b2 in 0xa0u8..=0xbf {
+            assert!(g.feed(&s1, &[], &[0xed, b2], &mut STEPS.clone()).is_none(), "combined 0xed 0x{b2:02x}");
+            assert!(g.feed(&s2, &p1, &[b2], &mut STEPS.clone()).is_none(), "split 0xed + 0x{b2:02x}");
+        }
+
+        // End-to-end Constraint check: after `{"` and 0xED, surrogate continuation bytes are masked out while valid
+        // Hangul continuation bytes stay allowed.
+        // 0: `{"`, 1: [0xed], 2: [0x95], 3: [0x9c], 4: [0xa0], 5: [0xed, 0xa0], 6: [0x80], 7: eos
+        let bytes = Arc::new(vec![
+            b"{\"".to_vec(), vec![0xed], vec![0x95], vec![0x9c], vec![0xa0], vec![0xed, 0xa0], vec![0x80], vec![],
+        ]);
+        let mut c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g: g.clone(), part: vec![], bytes }), eos: vec![7], wait: None };
+        c.accept(0);
+        assert!(c.allows(1) && !c.allows(5));
+        c.accept(1);
+        assert!(c.allows(2) && !c.allows(4));
+        let mut logits = vec![0.0; 8];
+        c.mask(&mut logits);
+        assert_eq!(logits[2], 0.0);
+        assert_eq!(logits[4], f32::NEG_INFINITY);
+
+        // With 0x0000..=0xD7FF excluded, lead byte 0xED can only lead to surrogates and must be refused, while 0xEE
+        // (U+E000..=U+EFFF) stays allowed.
+        let high_only = Grammar::parse(r"root ::= [^\x00-\ud7ff]").unwrap();
+        let hs = high_only.start();
+        assert!(high_only.feed(&hs, &[], &[0xed], &mut STEPS.clone()).is_none());
+        assert!(high_only.feed(&hs, &[], &[0xee], &mut STEPS.clone()).is_some());
+    }
+
+    #[test]
+    fn partial_utf8_respects_negated_range_unions_and_inverted_ranges() {
+        // Adjacent negated ranges [0x80..=0x9F] and [0xA0..=0xBF] together cover all code points starting with 0xC2.
+        let g = Grammar::parse(r"root ::= [^\u0080-\u009f\u00a0-\u00bf]").unwrap();
+        let st = g.start();
+        assert!(g.feed(&st, &[], &[0xc2], &mut STEPS.clone()).is_none());
+        assert!(g.feed(&st, &[], &[0xc3], &mut STEPS.clone()).is_some());
+
+        // Leaving a single uncovered code point (U+009F) still allows 0xC2.
+        let g_gap = Grammar::parse(r"root ::= [^\u0080-\u009e\u00a0-\u00bf]").unwrap();
+        let st_gap = g_gap.start();
+        assert!(g_gap.feed(&st_gap, &[], &[0xc2], &mut STEPS.clone()).is_some());
+        assert!(g_gap.feed(&st_gap, &[], &[0xc2, 0x9f], &mut STEPS.clone()).is_some());
+        assert!(g_gap.feed(&st_gap, &[], &[0xc2, 0x9e], &mut STEPS.clone()).is_none());
+
+        // An inverted positive range [0xB0..=0x90] matches no character, so 0xC2 must not be allowed as its prefix.
+        let g_inv = Grammar::parse(r"root ::= [\u00b0-\u0090]").unwrap();
+        assert!(g_inv.feed(&g_inv.start(), &[], &[0xc2], &mut STEPS.clone()).is_none());
+
+        // Exhaustive check inside a JSON string: every 2-byte prefix of a 3- or 4-byte UTF-8 sequence is accepted iff
+        // at least one valid UTF-8 completion exists.
+        let json = Grammar::parse(JSON_GBNF).unwrap();
+        let (in_str, _) = json.feed(&json.start(), &[], b"{\"", &mut STEPS.clone()).unwrap();
+        for b1 in 0xe0u8..=0xf4 {
+            let n = if b1 < 0xf0 { 3 } else { 4 };
+            for b2 in 0x80u8..=0xbf {
+                let got = json.feed(&in_str, &[], &[b1, b2], &mut STEPS.clone()).is_some();
+                let valid = if n == 3 {
+                    (0x80u8..=0xbf).any(|b3| std::str::from_utf8(&[b1, b2, b3]).is_ok())
+                } else {
+                    (0x80u8..=0xbf).any(|b3| std::str::from_utf8(&[b1, b2, b3, 0x80]).is_ok())
+                };
+                assert_eq!(got, valid, "prefix [0x{b1:02x}, 0x{b2:02x}]");
+            }
+        }
     }
 
     #[test]
